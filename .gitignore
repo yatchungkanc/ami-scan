@@ -1,0 +1,3 @@
+scan-results/*
+**/__pycache__/*
+extra-ca/*.pem

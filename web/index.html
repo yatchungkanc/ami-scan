@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMI Scan Console</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <div class="brand">AMI Scan Console<small id="cfg-note"></small></div>
+    <nav class="tabs" aria-label="Sections">
+      <a class="tab" id="nav-scan" href="#/accounts">New scan</a>
+      <a class="tab" id="nav-batch" href="#/batch" hidden>Running</a>
+      <a class="tab" id="nav-history" href="#/history">History</a>
+      <a class="tab" id="nav-settings" href="#/settings">Settings</a>
+    </nav>
+    <button class="btn" id="theme" type="button" title="Switch light or dark theme">Theme</button>
+  </div>
+</header>
+<main class="wrap" id="app" aria-live="polite"><p class="muted">Loading...</p></main>
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
