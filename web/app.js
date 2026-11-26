@@ -40,6 +40,8 @@
   }
   const qs = (o) => Object.entries(o).filter(([, v]) => v !== '' && v != null && v !== false).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v === true ? '1' : v)).join('&');
   const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '-');
+  const fmtIso = (iso) => (iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '-');
+  const fmtAge = (h) => (h == null ? '' : h < 1 ? 'less than an hour ago' : h < 48 ? Math.round(h) + ' hours ago' : Math.round(h / 24) + ' days ago');
   const fmtDate = (iso) => (iso ? new Date(iso).toLocaleDateString([], { dateStyle: 'medium' }) : '-');
   const fmtDur = (s) => { if (s == null) return '-'; s = Math.round(s); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's'; };
   const num = (n) => Number(n || 0).toLocaleString();
@@ -311,7 +313,7 @@
 
 
   // ------------------------------------------------------------------ settings
-  const SET_ORDER = ['max_parallel', 'max_selection', 'retries', 'retry_backoff_s', 'scan_timeout_s', 'prime_trivy_db', 'default_region'];
+  const SET_ORDER = ['max_parallel', 'max_selection', 'retries', 'retry_backoff_s', 'scan_timeout_s', 'prime_trivy_db', 'db_max_age_h', 'default_region'];
   const fmtMb = (mb) => (mb == null ? 'unknown' : mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB');
   function memoryBanner(m, parallel) {
     return `<div class="banner warn"><b>${parallel} scans in parallel may run out of memory</b><span class="note">This machine has ${esc(fmtMb(m.machine_mb))} and the largest scan so far used ${esc(fmtMb(m.peak_mb))}, so about ${m.recommended_parallel} should fit. If a scan is killed (exit -9), lower <a href="#/settings">Parallel scans</a> or give the machine more memory.</span></div>`;
@@ -334,6 +336,22 @@
       <div><div class="ctl">${ctl}<span class="src${src === 'saved' ? ' saved' : ''}" title="Where the current value comes from">${esc(src)}</span></div>
       <div class="rng">${esc(range)}${src !== 'saved' && sp.env ? ` · env ${esc(sp.env)}` : ''}</div>${err ? `<div class="err" role="alert">${esc(err)}</div>` : ''}</div></div>`;
   }
+  function dbPanel(d) {
+    const x = d.database || {}, db = x.db, jdb = x.java_db, chk = x.last_check;
+    const state = { fresh: ['done', 'Up to date'], stale: ['failed', 'Too old'], missing: ['queued', 'Not downloaded'] }[x.state] || ['queued', x.state || 'unknown'];
+    const when = (m) => (m ? `${esc(fmtIso(m.updated_at))}<br><span class="sub">${esc(fmtAge(m.age_h))}</span>` : 'not downloaded');
+    return `<div class="panel"><h3>Vulnerability database ${pill(state[0], state[1])}</h3>
+      ${x.message ? `<div class="banner ${x.state === 'stale' ? 'bad' : 'warn'}"><b>${esc(x.message)}</b></div>` : ''}
+      <dl class="facts">
+        <div><dt>Trivy version</dt><dd class="mono">${esc(x.trivy_version || 'unknown')}</dd></div>
+        <div><dt>Vulnerability DB built</dt><dd>${when(db)}</dd></div>
+        <div><dt>Trivy looks for a newer one after</dt><dd>${db ? esc(fmtIso(db.next_update)) : '-'}</dd></div>
+        <div><dt>Downloaded here</dt><dd>${db ? esc(fmtIso(db.downloaded_at)) : '-'}</dd></div>
+        <div><dt>Java index DB built</dt><dd>${when(jdb)}</dd></div>
+        <div><dt>Last refresh check</dt><dd>${chk ? `${esc(fmtTime(chk.at))}<br><span class="sub">${chk.download_error ? 'download problem: ' + esc(chk.download_error.slice(0, 160)) : 'downloaded'} · self-test ${chk.canary && chk.canary.ok ? 'passed' : 'FAILED: ' + esc((chk.canary && chk.canary.message) || '')}</span>` : 'none since this server started'}</dd></div></dl>
+      <div class="bar"><span class="grow note">The database is refreshed automatically when a batch starts, and the self-test scans a built-in sample to prove detection works. The image uses the newest trivy at build time; rebuild it regularly.</span>
+        <button type="button" class="btn" data-act="db-refresh"${d.running_batch || x.refreshing ? ' disabled' : ''}>${x.refreshing ? 'Refreshing...' : 'Refresh now'}</button></div></div>`;
+  }
   function drawSettings(errors, banner) {
     const d = st.settings.data, m = d.memory;
     const ro = d.readonly;
@@ -346,6 +364,7 @@
       <div class="bar"><span class="grow note">Only values you change are saved; everything else keeps following the environment and defaults.</span>
         <button type="button" class="btn" data-act="set-reset">${st.settings.armed ? 'Click again to reset' : 'Reset to defaults'}</button>
         <button type="button" class="btn primary" data-act="set-save">Save settings</button></div>
+      ${dbPanel(d)}
       <div class="panel"><h3>This machine</h3>
         <dl class="facts"><div><dt>Memory available</dt><dd>${esc(fmtMb(m.machine_mb))}</dd></div>
           <div><dt>Largest scan so far</dt><dd>${m.peak_mb ? esc(fmtMb(m.peak_mb)) : 'not measured yet'}</dd></div>
@@ -432,6 +451,7 @@
       <dl class="panel facts"><div><dt>OS</dt><dd>${esc(s.os_family ? s.os_family + ' ' + s.os_name : 'not detected')}${s.eosl ? ' <span class="pill failed">end of support</span>' : ''}</dd></div>
         <div><dt>Started</dt><dd>${esc(fmtTime(s.started_at))}</dd></div><div><dt>Duration</dt><dd>${esc(fmtDur(s.duration_s))}</dd></div>
         <div><dt>Account / region</dt><dd class="mono">${esc(s.account_id || '-')} ${esc(s.region || '')}</dd></div><div><dt>Snapshot</dt><dd class="mono">${esc(s.snapshot_id || '-')}</dd></div>
+        <div><dt>Scanned with</dt><dd>${s.trivy_version ? `trivy <span class="mono">${esc(s.trivy_version)}</span>, database built ${esc(fmtIso(s.db_updated_at))}` : '<span class="sub">not recorded (older scan)</span>'}</dd></div>
         <div><dt>Attempts</dt><dd>${esc(s.attempts)}</dd></div><div><dt>Rows / unique CVEs</dt><dd>${num(s.total)} / ${num(s.unique_cves)}</dd></div><div><dt>With a fix</dt><dd>${num(s.fixable)}</dd></div></dl>
       ${s.status === 'done' ? `
       <div class="chips" role="group" aria-label="Severity">${[['', 'All', s.total]].concat(SEVS.map((k) => [k, k[0] + k.slice(1).toLowerCase(), s[k.toLowerCase()]])).map(([k, l, n]) => `<button type="button" class="chip" data-act="sev" data-sev="${k}" aria-pressed="${f.severity === k}">${esc(l)} ${num(n)}</button>`).join('')}</div>
@@ -560,6 +580,15 @@
     drawSettings(e.fields);
     st.settings.data.values = saved;
   }
+  on('db-refresh', 'click', async (el) => {
+    el.disabled = true; el.textContent = 'Refreshing...';
+    try {
+      await api('/api/db/refresh', { method: 'POST', body: {} });
+      if (location.hash === '#/settings') { st.settings.data = await api('/api/settings'); drawSettings(); }
+      const x = st.settings.data.database, c = x.last_check;
+      toast(c && c.canary && c.canary.ok && !c.download_error ? 'Vulnerability database refreshed.' : 'Refresh finished with a problem: see the panel.');
+    } catch (e) { toast(e.message); if (location.hash === '#/settings') drawSettings(); }
+  });
   on('set-reset', 'click', async () => {
     if (!st.settings.armed) { st.settings.armed = true; drawSettings(); setTimeout(() => { st.settings.armed = false; if (location.hash === '#/settings' && st.settings.data) drawSettings(); }, 4000); return; }
     try {

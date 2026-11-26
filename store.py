@@ -54,7 +54,10 @@ CREATE TABLE IF NOT EXISTS scans (
     account_id  TEXT,
     region      TEXT,
     label       TEXT,
-    peak_mem_mb INTEGER
+    peak_mem_mb INTEGER,
+    trivy_version TEXT,
+    db_updated_at TEXT,
+    java_db_updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS scans_target ON scans(target, started_at DESC);
 CREATE INDEX IF NOT EXISTS scans_started ON scans(started_at DESC);
@@ -103,7 +106,8 @@ class Store:
         """Add columns introduced after a database file was first created."""
         have = {r["name"] for r in self.db.execute("PRAGMA table_info(scans)")}
         for col, kind in (("batch_id", "TEXT"), ("account_id", "TEXT"), ("region", "TEXT"), ("label", "TEXT"),
-                          ("peak_mem_mb", "INTEGER")):
+                          ("peak_mem_mb", "INTEGER"), ("trivy_version", "TEXT"), ("db_updated_at", "TEXT"),
+                          ("java_db_updated_at", "TEXT")):
             if col not in have:
                 self.db.execute(f"ALTER TABLE scans ADD COLUMN {col} {kind}")
         self.db.execute("CREATE INDEX IF NOT EXISTS scans_batch ON scans(batch_id)")
@@ -151,6 +155,8 @@ class Store:
             warnings_json=json.dumps(r.get("warnings") or []),
             batch_id=meta.get("batch_id"), account_id=meta.get("account_id"),
             region=meta.get("region"), label=meta.get("label"), peak_mem_mb=r.get("peak_mem_mb"),
+            trivy_version=r.get("trivy_version"), db_updated_at=r.get("db_updated_at"),
+            java_db_updated_at=r.get("java_db_updated_at"),
         )
         cols = ", ".join(values)
         marks = ", ".join(":" + k for k in values)

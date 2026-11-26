@@ -34,6 +34,9 @@ SPEC = {
     "prime_trivy_db": dict(type="bool", default=True, env="AMI_SCAN_PRIME_DB", label="Download the vulnerability DB before each batch",
                            help="Downloads (or refreshes) the database once so parallel scans do not each fetch it. "
                                 "Turn off only if the database is already up to date."),
+    "db_max_age_h": dict(type="int", default=48, min=0, max=720, env="AMI_SCAN_DB_MAX_AGE", label="Refuse a vulnerability DB older than (hours)",
+                         help="If the database is still older than this after the refresh (the download failed), no scan starts. "
+                              "The database is rebuilt upstream about every 12 hours. 0 turns the check off."),
     "default_region": dict(type="region", default="", env="AMI_SCAN_DEFAULT_REGION", label="Default region",
                            help="Region pre-filled on the accounts page. Empty means AWS_REGION, the profile's region, or eu-west-1."),
 }
@@ -157,7 +160,8 @@ class SettingsStore:
     def batch_settings(self):
         v = self.values()
         return BatchSettings(max_parallel=v["max_parallel"], max_selection=v["max_selection"], retries=v["retries"],
-                             retry_backoff_s=float(v["retry_backoff_s"]), prime_trivy_db=v["prime_trivy_db"])
+                             retry_backoff_s=float(v["retry_backoff_s"]), prime_trivy_db=v["prime_trivy_db"],
+                             db_max_age_h=v["db_max_age_h"])
 
     # ---- changing ----
     def update(self, patch):

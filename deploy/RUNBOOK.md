@@ -47,6 +47,8 @@ Check the subnet has outbound access (the task must reach ghcr.io for the vulner
 
 Behind a TLS-inspecting proxy (Zscaler) the build trusts the certificates in `extra-ca/*.pem`, for the build only; they are not in the final image.
 
+Trivy is not pinned: the build uses the newest release (`push_image.sh` passes `--pull` so the tag is re-fetched). A pinned trivy eventually cannot read the vulnerability DB (its schema changes) and misses new operating system releases, so **rebuild and push at least weekly** (a scheduled job is not set up; run it by hand or from your CI). The build also runs a smoke test: it downloads the databases and scans a built-in sample with a known vulnerable package, and fails if nothing is detected, so a bad trivy release never reaches the image. To roll back to a specific release: `TRIVY_VERSION=0.76.2 deploy/aws/push_image.sh` (for a local build, `podman build --build-arg TRIVY_VERSION=0.76.2 ...`). The version in the image: `podman run --rm --entrypoint cat ami-scan /etc/trivy-version`; each scan also records it.
+
 ### 2.3 First scan
 
     deploy/aws/run.sh ami-051329fa0556723d1
@@ -110,11 +112,14 @@ Settings page: **Settings** in the top bar edits the values that decide how scan
 | Retry wait | 0 to 600 s | 10 | wait before the first retry |
 | Scan time limit | 300 to 86400 s | 3600 | a scan running longer is stopped |
 | Download the vulnerability DB first | on/off | on | refresh the DB once before each batch |
+| Refuse a DB older than | 0 to 720 hours | 48 | if the vulnerability DB is still older than this after the refresh, no scan starts (0 = no check) |
 | Default region | region or empty | automatic | pre-filled on the accounts page |
 
-Order of precedence, lowest to highest: built-in default, environment variable (`AMI_SCAN_MAX_PARALLEL`, `AMI_SCAN_MAX_SELECTION`, `AMI_SCAN_RETRIES`, `AMI_SCAN_RETRY_BACKOFF`, `AMI_SCAN_TIMEOUT`, `AMI_SCAN_PRIME_DB`, `AMI_SCAN_DEFAULT_REGION`), command-line flag, then a value saved from the page. Each setting shows where its current value comes from. Only values you change are saved. **Reset to defaults** removes the saved file. The server enforces the ranges, whatever the browser sends.
+Order of precedence, lowest to highest: built-in default, environment variable (`AMI_SCAN_MAX_PARALLEL`, `AMI_SCAN_MAX_SELECTION`, `AMI_SCAN_RETRIES`, `AMI_SCAN_RETRY_BACKOFF`, `AMI_SCAN_TIMEOUT`, `AMI_SCAN_PRIME_DB`, `AMI_SCAN_DB_MAX_AGE`, `AMI_SCAN_DEFAULT_REGION`), command-line flag, then a value saved from the page. Each setting shows where its current value comes from. Only values you change are saved. **Reset to defaults** removes the saved file. The server enforces the ranges, whatever the browser sends.
 
 The page also has a **This machine** panel: it shows the memory available, the largest memory a scan has used so far (measured by the scanner, so it fills in after your first batch), and how many scans in parallel should fit. A warning appears on the Settings and Review pages when Parallel scans is higher than that.
+
+Vulnerability database: the **Vulnerability database** panel on the Settings page shows the trivy version, when the vulnerability DB was built upstream (it is rebuilt about every 12 hours), when trivy will next look for a newer one, when it was downloaded here, the Java index DB, and the outcome of the last refresh. **Refresh now** downloads it on demand (not while a batch runs). Every batch start refreshes both databases and then runs a self-test: a built-in sample root filesystem with a known vulnerable package must produce findings. If the DB is older than the limit after the refresh (the download failed and an old copy was reused), or the self-test finds nothing, no scan starts and every target fails with `DB_STALE` or `DB_UNAVAILABLE` and a reason, instead of silently reporting too little. A failed download with a recent enough DB is accepted. Each scan records the trivy version and the DB build date (shown on the scan page, stored in `scans.trivy_version` / `db_updated_at`), so a change between two scans of the same snapshot can be told apart from a change on the AMI. From a shell: `podman run --rm ... ami-scan db status` and `db selftest`.
 
 Not editable from the page, on purpose: the results folder, the S3 upload target, the scan mode and the access token. They decide where results go and who can open the console, so they are set when the server starts.
 
@@ -189,7 +194,9 @@ On your Mac: `podman rmi ami-scan:latest` and delete `extra-ca/*.pem` if you no 
 | Scan fails: `trivy exited with code -9` / `trivy was killed (SIGKILL) ... ran out of memory` | the machine ran out of memory (several scans at once, small podman VM or small Fargate task) | podman: `podman machine set --memory 8192` and lower `AMI_SCAN_MAX_PARALLEL`; Fargate: raise `MEMORY` in `deploy/aws/config.sh` and rerun `setup.sh`; check `trivy peak memory` in the log to size it |
 | Build fails with certificate errors | TLS-inspecting proxy | put the proxy root CA `.pem` in `extra-ca/` and rebuild |
 | Task stops at once, `CannotPullContainerError` | image not pushed, or no route to ECR | run `push_image.sh`; check the subnet's NAT route |
-| Task log: could not pre-download Trivy DB | no route to ghcr.io / mirror.gcr.io | check NAT and firewall egress; the scan retries the download itself |
+| Scan fails `DB_STALE: the vulnerability database was built N hours ago` | the refresh failed and the only copy is old | check egress to `mirror.gcr.io` and `ghcr.io` (and the TLS inspection CA); see the last refresh check on the Settings page; `Refresh now` retries |
+| Scan fails `DB_UNAVAILABLE` | no DB could be downloaded, or the detection self-test found nothing | same network checks; if the self-test failed, rebuild the image (newest trivy) or retry later |
+| Task log: vulnerability DB download problem | no route to ghcr.io / mirror.gcr.io | check NAT and firewall egress; a recent enough DB is still used, otherwise the batch fails with `DB_STALE` |
 | Target `ACCESS_DENIED` | task role lacks a permission | read the action in the error; add it in `deploy/aws/setup.sh`; re-run setup |
 | Target `ACCESS_DENIED` with a KMS hint | key not granted to the role | set `KMS_KEY_ARN`, re-run setup; check the key policy allows the task role |
 | Target `BAD_TARGET` | id not in this account/region, or an instance-store AMI | check the id and `AWS_REGION` |

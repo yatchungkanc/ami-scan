@@ -81,6 +81,9 @@ class ScanResult:
     started_at: float | None = None
     finished_at: float | None = None
     peak_mem_mb: int | None = None        # highest resident memory seen for trivy (Linux only); use it to size machines
+    trivy_version: str | None = None      # provenance: which trivy and which vulnerability DB produced this result
+    db_updated_at: str | None = None      # when that DB was built upstream (ISO, UTC); findings change as this moves
+    java_db_updated_at: str | None = None
 
     @property
     def duration_s(self):
@@ -267,19 +270,19 @@ def make_scan_cache(cache_dir, shared=None):
     trivy keeps a per-scan layer cache (fanal.db) that only one process may open. Two scans sharing
     one cache dir make the second fail with "cache may be in use by another process". So each scan
     gets a private cache dir, and the large vulnerability DBs are linked in from the shared cache.
-    Returns True if a DB was linked (so the scan must not try to update it).
+    Returns (db_linked, java_db_linked): linked DBs must not be updated by the scan.
     """
     shared = Path(shared) if shared else shared_trivy_cache()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    linked = False
-    for name in ("db", "java-db"):
+    linked = {"db": False, "java-db": False}
+    for name in linked:
         src = shared / name
         if (src / ("trivy.db" if name == "db" else "trivy-java.db")).exists():
             link = cache_dir / name
             if not link.exists() and not link.is_symlink():
                 link.symlink_to(src, target_is_directory=True)
-            linked = linked or name == "db"
-    return linked
+            linked[name] = True
+    return linked["db"], linked["java-db"]
 
 
 def remove_scan_cache(cache_dir):
@@ -291,9 +294,24 @@ def remove_scan_cache(cache_dir):
     shutil.rmtree(cache_dir, ignore_errors=True)
 
 
+def _record_db_provenance(result, cache_dir):
+    """Note which trivy and which DB build this scan used, read from the scan's own cache dir."""
+    import trivydb  # here, not at the top: trivydb imports this module
+    try:
+        result.trivy_version = trivydb.trivy_version()
+        db = trivydb.read_metadata(cache_dir / "db")
+        jdb = trivydb.read_metadata(cache_dir / "java-db")
+        result.db_updated_at = db and db.get("updated_at")
+        result.java_db_updated_at = jdb and jdb.get("updated_at")
+        if result.db_updated_at:
+            log(f"trivy {result.trivy_version}, vulnerability DB built {result.db_updated_at}", result.target)
+    except Exception as e:  # noqa: BLE001  provenance must never fail a scan
+        log(f"could not read DB details: {e!r}", result.target)
+
+
 def run_vm(settings, session, snap, outdir, ctx):
     cache_dir = outdir / "trivy-cache"
-    db_linked = make_scan_cache(cache_dir)
+    db_linked, java_linked = make_scan_cache(cache_dir)
     cmd = [
         "trivy", "vm",
         "--scanners", "vuln",
@@ -306,6 +324,8 @@ def run_vm(settings, session, snap, outdir, ctx):
     # Never let parallel scans write to the shared DB. Without a shared DB, this scan downloads its own.
     if db_linked or settings.skip_db_update:
         cmd.append("--skip-db-update")
+    if java_linked:
+        cmd.append("--skip-java-db-update")
     cmd.append(f"ebs:{snap}")
     env = os.environ.copy()
     if settings.profile:
@@ -340,6 +360,7 @@ def run_vm(settings, session, snap, outdir, ctx):
                     proc.wait()
                 raise
     finally:
+        _record_db_provenance(ctx.result, cache_dir)  # before the cache (and the links to the shared DBs) is removed
         remove_scan_cache(cache_dir)
     if peak:
         ctx.result.peak_mem_mb = peak

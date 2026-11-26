@@ -31,6 +31,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import inventory
+import trivydb
 from accounts import ACCOUNT_ID, Accounts
 from batch import BatchRunner, Target
 from errors import LimitError, ScanError, classify
@@ -68,6 +69,8 @@ class BatchManager:
         self._lock = threading.Lock()
         self._batches = {}   # id -> record
         self._order = []
+        self._db_lock = threading.Lock()   # held while the Refresh button downloads the DBs
+        self.last_db_check = None          # {at, download_error, canary} of the latest refresh
 
     # ---- queries ----
     def _active(self):
@@ -134,6 +137,9 @@ class BatchManager:
             metas[t.key] = {"batch_id": batch_id, "account_id": account_id, "account_name": acct["name"] or acct["profile"] or account_id,
                             "region": region, "label": str(it.get("label") or "")[:200]}
         with self._lock:
+            if self._db_lock.locked():
+                raise ApiError(409, "DB_REFRESHING", "the vulnerability database is being refreshed",
+                               "Try again in a minute.")
             if self._active():
                 raise ApiError(409, "BATCH_RUNNING", "a batch is already running",
                                "Wait for it to finish or cancel it; one batch runs at a time so the parallel limit holds.")
@@ -156,10 +162,31 @@ class BatchManager:
         threading.Thread(target=self._run, args=(rec, seen), name=f"batch-{batch_id}", daemon=True).start()
         return self.view(rec)
 
+    def note_db_check(self, st):
+        """Remember the outcome of the latest DB refresh (a batch start or the Refresh button) for the Settings page."""
+        if st:
+            self.last_db_check = {"at": time.time(), "download_error": st.get("download_error"), "canary": st.get("canary")}
+
+    def refresh_db(self):
+        """Refresh the DBs now. Not while scans run: they read the shared DB files."""
+        with self._lock:
+            if self._active():
+                raise ApiError(409, "BATCH_RUNNING", "a batch is running",
+                               "Refresh the database when no scan is running; scans read its files.")
+            if not self._db_lock.acquire(blocking=False):
+                raise ApiError(409, "DB_REFRESHING", "a refresh is already in progress")
+        try:
+            st = trivydb.prime(self.settings.get("db_max_age_h"))
+            self.note_db_check(st)
+            return st
+        finally:
+            self._db_lock.release()
+
     def _run(self, rec, seen):
         runner = rec["runner"]
         try:
             runner.start()
+            self.note_db_check(runner.db_info)
             results = runner.wait()
             self.store.record_snapshot([r.to_dict() for r in results], seen, rec["metas"])
             if self.upload_uri:
@@ -210,6 +237,8 @@ class App:
                              "auth": bool(self.token), "memory": self.memory_facts(v["max_parallel"])}
             if path == "/api/settings":
                 return 200, self.settings_view()
+            if path == "/api/db":
+                return 200, self.db_view()
             if path == "/api/accounts":
                 return 200, {"accounts": self.accounts.list(refresh=_flag(q, "refresh"))}
             if path == "/api/amis":
@@ -256,6 +285,9 @@ class App:
                     raise ApiError(400, "INVALID_SETTING", "some settings are not valid", "Fix the marked fields and save again.",
                                    fields=e.fields) from e
                 return 200, self.settings_view()
+            if path == "/api/db/refresh":
+                self.batches.refresh_db()
+                return 200, self.db_view()
             if path == "/api/settings/reset":
                 self.batches.settings.reset()
                 return 200, self.settings_view()
@@ -268,6 +300,13 @@ class App:
 
     def default_region(self):
         return self.batches.settings.get("default_region") or self.accounts.default_region()
+
+    def db_view(self):
+        """Trivy version and the vulnerability DBs: when they were built, when trivy next looks, freshness."""
+        st = trivydb.status(max_age_h=self.batches.settings.get("db_max_age_h"))
+        st["last_check"] = self.batches.last_db_check
+        st["refreshing"] = self.batches._db_lock.locked()
+        return st
 
     def memory_facts(self, max_parallel):
         mem, peak = machine_memory_mb(), self.store.peak_memory_mb()
@@ -288,6 +327,7 @@ class App:
                          "access_token": "required" if self.token else "not set (localhost only)",
                          "settings_file": str(st.path)},
             "memory": self.memory_facts(v["max_parallel"]),
+            "database": self.db_view(),
             "running_batch": running,
         }
 

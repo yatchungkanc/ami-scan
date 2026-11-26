@@ -10,7 +10,9 @@ Rules enforced here, not in the UI:
   - one failing scan never stops the others
   - transient failures (throttling, timeouts) are retried `retries` times with backoff
   - ec2 mode: each concurrent scan gets its own attach device (/dev/sdf, /dev/sdg, ...)
-  - the Trivy DB is downloaded once up front, then scans run with --skip-db-update
+  - the Trivy DBs are downloaded once up front, then scans run with --skip-db-update. If the DB is older than
+    `db_max_age_h` after that (the download failed and an old copy was reused), or the detection canary fails,
+    no scan starts: every target fails with DB_STALE / DB_UNAVAILABLE instead of silently missing new CVEs.
 """
 import dataclasses
 import json
@@ -24,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import trivydb
 from errors import Cancelled, LimitError, ScanError, classify
 from scanner import ScanResult, ScanSettings, log, scan_ami
 
@@ -37,6 +40,7 @@ class BatchSettings:
     retries: int = 1
     retry_backoff_s: float = 10.0
     prime_trivy_db: bool = True
+    db_max_age_h: int = trivydb.DEFAULT_MAX_AGE_H    # 0 = do not check how old the vulnerability DB is
 
     @classmethod
     def from_env(cls, **overrides):
@@ -44,7 +48,8 @@ class BatchSettings:
         s = cls()
         for field, env in (("max_parallel", "AMI_SCAN_MAX_PARALLEL"),
                            ("max_selection", "AMI_SCAN_MAX_SELECTION"),
-                           ("retries", "AMI_SCAN_RETRIES")):
+                           ("retries", "AMI_SCAN_RETRIES"),
+                           ("db_max_age_h", "AMI_SCAN_DB_MAX_AGE")):
             raw = os.environ.get(env)
             if raw:
                 try:
@@ -87,17 +92,6 @@ class Target:
         return f"{self.profile or ''}/{self.region or ''}/{self.id}"
 
 
-def prime_trivy_db(timeout_s=900):
-    """Download the vulnerability DB once so parallel scans do not race on the cache."""
-    try:
-        subprocess.run(["trivy", "image", "--download-db-only", "--quiet"],
-                       check=True, capture_output=True, timeout=timeout_s)
-        return True
-    except Exception as e:  # noqa: BLE001
-        log(f"could not pre-download Trivy DB ({e!r}); scans will update it themselves")
-        return False
-
-
 class BatchRunner:
     def __init__(self, targets, scan_settings=None, batch_settings=None, *,
                  scan_fn=scan_ami, on_update=None, batch_id=None):
@@ -136,16 +130,16 @@ class BatchRunner:
         self._devices = None
         self.started_at = None
         self.finished_at = None
+        self.db_info = None       # trivydb.status() as seen when the batch started (None if not checked)
+        self._blocked = None      # ScanError that stops every scan from starting (stale or broken DB)
 
     # ---- public ----
     def start(self):
         if self._executor:
             raise RuntimeError("batch already started")
         self.started_at = time.time()
-        if self.scan_settings.mode == "vm" and self.batch_settings.prime_trivy_db \
-                and not self.scan_settings.skip_db_update:
-            if prime_trivy_db():
-                self.scan_settings = dataclasses.replace(self.scan_settings, skip_db_update=True)
+        if self.scan_settings.mode == "vm" and not self.scan_settings.skip_db_update:
+            self._prepare_db()
         if self.scan_settings.mode == "ec2":
             self._devices = queue.Queue()
             for d in EC2_DEVICES[: self.batch_settings.max_parallel]:
@@ -154,6 +148,20 @@ class BatchRunner:
             max_workers=self.batch_settings.max_parallel, thread_name_prefix="scan")
         self._futures = [self._executor.submit(self._work, t) for t in self.targets]
         return self
+
+    def _prepare_db(self):
+        age = self.batch_settings.db_max_age_h
+        if self.batch_settings.prime_trivy_db:
+            st = trivydb.prime(age)
+            try:
+                trivydb.check_prime(st)
+                self.scan_settings = dataclasses.replace(self.scan_settings, skip_db_update=True)
+            except ScanError as e:
+                self._blocked = e
+                log(f"not starting scans: {e.message}")
+        else:  # DB download is switched off: trivy itself refreshes a DB that is past its NextUpdate, and fails if it cannot
+            st = None
+        self.db_info = st
 
     def wait(self):
         """Block until every scan has finished. Returns results in input order."""
@@ -205,6 +213,9 @@ class BatchRunner:
         try:
             if self._cancel.is_set():
                 self._set(t.key, self._synthetic(t, Cancelled("cancelled before it started", stage="queued")))
+                return
+            if self._blocked is not None:
+                self._set(t.key, self._synthetic(t, self._blocked, status="failed"))
                 return
             attempt = 0
             while True:

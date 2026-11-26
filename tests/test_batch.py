@@ -305,8 +305,8 @@ class ScanCache(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             shared = self.shared_with_db(d)
             a, b = Path(d) / "a", Path(d) / "b"
-            self.assertTrue(scanner.make_scan_cache(a, shared))
-            self.assertTrue(scanner.make_scan_cache(b, shared))
+            self.assertEqual(scanner.make_scan_cache(a, shared), (True, False))
+            self.assertEqual(scanner.make_scan_cache(b, shared), (True, False))
             self.assertNotEqual(a, b)
             self.assertTrue((a / "db").is_symlink())
             self.assertTrue((a / "db" / "trivy.db").exists())
@@ -323,7 +323,7 @@ class ScanCache(unittest.TestCase):
 
     def test_no_shared_db_means_scan_downloads_its_own(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertFalse(scanner.make_scan_cache(Path(d) / "a", Path(d) / "missing"))
+            self.assertEqual(scanner.make_scan_cache(Path(d) / "a", Path(d) / "missing"), (False, False))
 
     def test_vm_command_uses_private_cache_and_skips_update(self):
         captured = {}

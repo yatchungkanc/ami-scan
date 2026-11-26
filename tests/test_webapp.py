@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -415,6 +416,70 @@ class SettingsApi(unittest.TestCase):
         self.assertTrue(self.f.call("GET", "/api/settings")[1]["memory"]["too_many"])
         self.post({"max_parallel": 1})
         self.assertFalse(self.f.call("GET", "/api/config")[1]["memory"]["too_many"])
+
+
+class DatabasePanel(unittest.TestCase):
+    STATUS = {"trivy_version": "9.9.9", "cache_dir": "/c", "max_age_h": 48, "state": "fresh", "message": "",
+              "db": {"version": 2, "updated_at": "2026-11-26T07:00:00+00:00", "next_update": "2026-11-27T07:00:00+00:00",
+                     "downloaded_at": "2026-11-26T08:00:00+00:00", "age_h": 5.0}, "java_db": None}
+
+    def setUp(self):
+        self.f = Fixture()
+        p = mock.patch.object(webapp.trivydb, "status", side_effect=lambda **kw: dict(self.STATUS, max_age_h=kw.get("max_age_h")))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self.f.close()
+
+    def test_db_endpoint_and_settings_view_show_when_it_was_built(self):
+        s, d, _ = self.f.call("GET", "/api/db")
+        self.assertEqual(s, 200)
+        self.assertEqual((d["trivy_version"], d["state"], d["db"]["updated_at"][:10]), ("9.9.9", "fresh", "2026-11-26"))
+        self.assertIsNone(d["last_check"])
+        self.assertEqual(self.f.call("GET", "/api/settings")[1]["database"]["db"]["next_update"][:10], "2026-11-27")
+
+    def test_age_limit_is_a_setting_and_reaches_the_status_call(self):
+        s, v, _ = self.f.call("POST", "/api/settings", {"values": {"db_max_age_h": 12}})
+        self.assertEqual(s, 200)
+        self.assertEqual(self.f.call("GET", "/api/db")[1]["max_age_h"], 12)
+        s, e, _ = self.f.call("POST", "/api/settings", {"values": {"db_max_age_h": 100000}})
+        self.assertEqual(s, 400)
+
+    def test_refresh_runs_prime_and_remembers_the_result(self):
+        prime = {"download_error": None, "canary": {"ok": True, "message": "canary found 12 known vulnerabilities"}}
+        with mock.patch.object(webapp.trivydb, "prime", return_value=prime) as p:
+            s, d, _ = self.f.call("POST", "/api/db/refresh", {})
+        self.assertEqual(s, 200)
+        p.assert_called_once_with(48)
+        self.assertTrue(d["last_check"]["canary"]["ok"])
+        self.assertIsNone(d["last_check"]["download_error"])
+
+    def test_refresh_is_refused_while_a_batch_runs(self):
+        self.f.gate.clear()
+        s, b, _ = self.f.call("POST", "/api/batches", {"targets": targets(A0)})
+        self.assertEqual(s, 201)
+        with mock.patch.object(webapp.trivydb, "prime") as p:
+            s, e, _ = self.f.call("POST", "/api/db/refresh", {})
+        self.assertEqual((s, e["error"]["code"]), (409, "BATCH_RUNNING"))
+        p.assert_not_called()
+        self.f.gate.set()
+        self.f.wait_done(b["id"])
+
+    def test_batches_are_refused_while_a_refresh_runs(self):
+        self.assertTrue(self.f.app.batches._db_lock.acquire(blocking=False))
+        try:
+            s, e, _ = self.f.call("POST", "/api/batches", {"targets": targets(A0)})
+            self.assertEqual((s, e["error"]["code"]), (409, "DB_REFRESHING"))
+            self.assertTrue(self.f.call("GET", "/api/db")[1]["refreshing"])
+        finally:
+            self.f.app.batches._db_lock.release()
+
+    def test_scan_detail_includes_trivy_and_db_provenance(self):
+        self.f.app.store.ingest({"target": "ami-p", "scan_id": "prov1", "status": "done", "started_at": time.time(),
+                                 "trivy_version": "9.9.9", "db_updated_at": "2026-11-26T07:00:00+00:00"})
+        d = self.f.call("GET", "/api/scans/prov1")[1]
+        self.assertEqual((d["trivy_version"], d["db_updated_at"][:10]), ("9.9.9", "2026-11-26"))
 
 
 if __name__ == "__main__":
