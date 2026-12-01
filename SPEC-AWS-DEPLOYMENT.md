@@ -3,6 +3,24 @@
 Target system. Not built yet.
 Builds on `SPEC.md` (the system at commit `3443d29`). Everything in `SPEC.md` applies unless this document changes it. With `AMI_SCAN_RUNNER=local` (the default) the system behaves exactly as `SPEC.md` describes. Order of work: `deploy/PLAN-console-deployment.md`.
 
+## Delivery phases
+
+The domain name, ACM certificate and identity provider app (section 9) are not available yet, so delivery is split:
+
+- **Phase 1 (no external inputs):** scanner tasks on Fargate, state in S3, and `AMI_SCAN_RUNNER=fargate` with the console still running locally. Sections 4 and 5 except sign-in, and the scanner-side scripts. Needs only the existing `setup.sh`, `push_image.sh`, `run.sh`.
+- **Phase 2 (blocked on section 9):** console service, load balancer, OIDC sign-in, `console_setup.sh`, `console_teardown.sh`, `deploy.sh`, `redeploy.sh`.
+
+Network inputs for account 875143248408, VPC `vpc-040e7ac1a315cba70` (eu-west-1), whose subnet names are `opsbank2.dev.sn.*`:
+
+| Subnet | Kind | AZ | CIDR |
+|---|---|---|---|
+| subnet-0c9d4cf178f55a740 | private | eu-west-1a | 10.138.206.0/25 |
+| subnet-05450d040db128452 | private | eu-west-1b | 10.138.206.128/25 |
+| subnet-02c6d2822e28bd661 | public | eu-west-1a | 10.138.207.0/25 |
+| subnet-0ff7d056fcf4fb125 | public | eu-west-1b | 10.138.207.128/25 |
+
+Scanner tasks use the two private subnets. Whether they have a NAT route (needed for ECR, S3, EBS Direct and the trivy DB download) is not yet checked; `preflight.sh` must verify it.
+
 ## 1. Purpose and scope
 
 Run the web console as an always-on AWS service, and run every scan as its own short-lived ECS Fargate task started by the console. Users reach the console through an internal load balancer that signs them in with the company identity provider.
