@@ -57,6 +57,7 @@ class ScanSettings:
     remote_trivy_args: str = ""           # ec2 mode
     skip_db_update: bool = False          # set by the batch runner after it primes the DB once
     scan_timeout_s: int = 3600            # vm mode: kill trivy after this long
+    meta: dict = field(default_factory=dict)   # free-form key=value pairs copied into result.json (account, label, ...)
 
 
 @dataclass
@@ -84,6 +85,9 @@ class ScanResult:
     trivy_version: str | None = None      # provenance: which trivy and which vulnerability DB produced this result
     db_updated_at: str | None = None      # when that DB was built upstream (ISO, UTC); findings change as this moves
     java_db_updated_at: str | None = None
+    unique_cves: int | None = None        # distinct CVE ids (a kernel CVE repeats once per sub-package in `total`)
+    meta: dict = field(default_factory=dict)
+    task_id: str | None = None            # Fargate task id when the scan ran as its own task
 
     @property
     def duration_s(self):
@@ -538,6 +542,7 @@ def summarise(outdir, result):
     result.counts = {s: counts.get(s, 0) for s in SEVERITIES}
     result.fixable = {s: fixable.get(s, 0) for s in SEVERITIES}
     result.total = len(rows)
+    result.unique_cves = len({r["cve"] for r in rows})
     result.os = {"family": os_info.get("Family", ""), "name": os_info.get("Name", "")}
     result.eosl = bool(os_info.get("EOSL"))
     if not os_info.get("Family"):
@@ -549,6 +554,23 @@ def summarise(outdir, result):
             "Treat these results as incomplete and re-scan.")
 
 
+def write_result_file(result, outdir):
+    """Write result.json for a result that never reached scan_ami (e.g. blocked by a stale DB, cancelled
+    while queued), so a one-scan task always leaves the file that marks it complete. Returns the path or None."""
+    outdir = Path(outdir)
+    path = outdir / "result.json"
+    if path.exists():
+        return path
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+        result.outdir = str(outdir)
+        path.write_text(json.dumps(result.to_dict(), indent=2))
+        return path
+    except OSError as e:
+        log(f"could not write result.json: {e}", result.target)
+        return None
+
+
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
@@ -557,7 +579,8 @@ def scan_ami(target, settings, *, progress=None, cancel=None, scan_id=None):
     scan_id = scan_id or uuid.uuid4().hex[:8]
     outdir = Path(settings.outdir) / f"{target}-{scan_id}"
     result = ScanResult(target=target, scan_id=scan_id, mode=settings.mode,
-                        status="running", outdir=str(outdir), started_at=time.time())
+                        status="running", outdir=str(outdir), started_at=time.time(),
+                        meta=dict(settings.meta or {}))
     ctx = ScanContext(result, progress, cancel)
     ec2 = None
     try:

@@ -13,10 +13,15 @@ Modes
   vm   Local. Runs `trivy vm ebs:<snapshot>` from this machine (EBS Direct APIs).
   ec2  Orchestrates an existing scanner EC2 instance over SSM. Needs --scanner-instance and --bucket.
 
+One-scan task options (used when a console starts one Fargate task per scan):
+  --scan-id ID  --batch-id ID  --meta key=value (repeatable)  --status-uri s3://bucket/key.json
+  SIGTERM is handled like Ctrl-C: scans stop, temporary snapshots are removed, results are written and uploaded.
+
 Exit status: 0 all scans succeeded, 1 at least one failed, 2 bad arguments, 3 results could not be uploaded, 130 cancelled with Ctrl-C.
 Logic lives in scanner.py (one scan), batch.py (parallel runner) and errors.py (error types).
 """
 import argparse
+import functools
 import os
 import signal
 import sys
@@ -25,8 +30,8 @@ from pathlib import Path
 
 from batch import BatchRunner, BatchSettings
 from errors import ScanError
-from publish import upload_results
-from scanner import SEVERITIES, ScanSettings, log
+from publish import StatusReporter, upload_results
+from scanner import SEVERITIES, ScanSettings, log, scan_ami, write_result_file
 from store import DEFAULT_DB, Store
 
 
@@ -96,6 +101,11 @@ def main():
     p.add_argument("--max-selection", type=int, help="max targets per batch (default 10)")
     p.add_argument("--retries", type=int, help="retries for transient failures (default 1)")
     p.add_argument("--scan-timeout", type=int, default=3600, help="vm mode: seconds before trivy is killed")
+    p.add_argument("--scan-id", help="use this scan id (exactly one target)")
+    p.add_argument("--batch-id", help="use this batch id")
+    p.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                   help="extra fields recorded under 'meta' in result.json (repeatable)")
+    p.add_argument("--status-uri", metavar="S3_URI", help="keep a JSON status file at this s3:// key while scanning")
     p.add_argument("--scanner-instance", help="ec2 mode: instance id of the scanner")
     p.add_argument("--bucket", help="ec2 mode: S3 bucket for results")
     p.add_argument("--remote-trivy-args", default="",
@@ -109,15 +119,25 @@ def main():
     if not targets:
         p.error("give at least one target or --batch-file")
 
+    meta = {}
+    for item in args.meta:
+        k, sep, v = item.partition("=")
+        if not sep or not k:
+            p.error(f"--meta needs KEY=VALUE, got {item!r}")
+        meta[k] = v
+    if args.scan_id and len(set(targets)) != 1:
+        p.error("--scan-id needs exactly one target")
+
     settings = ScanSettings(
         mode=args.mode, profile=args.profile, region=args.region, outdir=args.outdir,
         scanner_instance=args.scanner_instance, bucket=args.bucket,
-        remote_trivy_args=args.remote_trivy_args, scan_timeout_s=args.scan_timeout,
+        remote_trivy_args=args.remote_trivy_args, scan_timeout_s=args.scan_timeout, meta=meta,
     )
     try:
         batch = BatchSettings.from_env(
             max_parallel=args.max_parallel, max_selection=args.max_selection, retries=args.retries)
-        runner = BatchRunner(targets, settings, batch)
+        scan_fn = functools.partial(scan_ami, scan_id=args.scan_id) if args.scan_id else scan_ami
+        runner = BatchRunner(targets, settings, batch, scan_fn=scan_fn, batch_id=args.batch_id)
     except ScanError as e:
         print(f"error: {e.message}", file=sys.stderr)
         if e.hint:
@@ -132,27 +152,45 @@ def main():
         except Exception as e:  # noqa: BLE001  a broken store must never stop scans
             log(f"result store unavailable, continuing without it: {e!r}")
 
+    status = None
+    if args.status_uri:
+        try:
+            status = StatusReporter(args.status_uri, log=log).start()
+        except Exception as e:  # noqa: BLE001  progress is optional
+            log(f"status file disabled: {e!r}")
+
     def record(snapshot):
         if store:
             store.record_snapshot(snapshot, recorded)
+        if status and snapshot:
+            status.update(snapshot[0])
 
     runner.on_update = record
     log(f"scanning {len(runner.targets)} target(s), up to {batch.max_parallel} at a time (batch {runner.batch_id})")
-    runner.start()
 
-    # Ctrl-C asks scans to stop and clean up instead of killing the process mid-attach.
+    # Ctrl-C and SIGTERM (what ECS sends when a task is stopped) ask scans to stop and clean up
+    # instead of killing the process mid-snapshot. A second signal exits at once.
     cancelled = threading.Event()
 
-    def on_sigint(_signum, _frame):
+    def on_signal(_signum, _frame):
         if cancelled.is_set():
-            log("second Ctrl-C: exiting now. Check for leaked volumes/snapshots tagged scanner=ami-vuln.")
+            log("second stop signal: exiting now. Check for leaked snapshots tagged scanner=ami-vuln.")
             raise SystemExit(130)
         cancelled.set()
         runner.cancel()
 
-    signal.signal(signal.SIGINT, on_sigint)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    runner.start()
     results = runner.wait()
+    if args.scan_id:  # a one-scan task must always leave result.json (blocked or cancelled before it ran)
+        r0 = results[0]
+        r0.scan_id = r0.scan_id or args.scan_id
+        r0.meta = r0.meta or meta
+        write_result_file(r0, Path(args.outdir) / f"{r0.target}-{args.scan_id}")
     record([r.to_dict() for r in results])  # catches anything finished before on_update was set
+    if status:
+        status.stop(final=results[0].to_dict() if len(results) == 1 else None)
     print_report(results)
     if store:
         print(f"Recorded in {store.path}  (python store.py list)")
@@ -161,7 +199,9 @@ def main():
         try:
             if store:
                 store.checkpoint()
-            keys = upload_results(args.outdir, args.upload, batch_id=runner.batch_id, raw=args.upload_raw)
+            one = f"{results[0].target}-{args.scan_id}" if args.scan_id else None
+            keys = upload_results(args.outdir, args.upload, batch_id=runner.batch_id, raw=args.upload_raw,
+                                  dirs=[one] if one else None, extras=not one)
             log(f"uploaded {len(keys)} file(s) to {args.upload}")
         except Exception as e:  # noqa: BLE001  results on a container disk are lost, so say so loudly
             upload_failed = True
