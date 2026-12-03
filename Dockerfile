@@ -40,7 +40,7 @@ RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin app \
  && chown -R app:app /data /var/cache/trivy
 
 WORKDIR /app
-COPY ami_scan.py batch.py errors.py scanner.py store.py publish.py webapp.py accounts.py inventory.py settings.py trivydb.py fargate_scan.py ./
+COPY ami_scan.py batch.py errors.py scanner.py store.py publish.py webapp.py accounts.py inventory.py settings.py trivydb.py fargate_scan.py artifactory.py ./
 COPY web ./web
 COPY tests ./tests
 COPY container/entrypoint.sh /usr/local/bin/entrypoint.sh

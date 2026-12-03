@@ -10,7 +10,8 @@
   const STATUS_ORDER = { running: 0, queued: 1, failed: 2, done: 3, cancelled: 4 };
 
   const st = {
-    cfg: null, token: null,
+    cfg: null, token: null, source: null,
+    art: { status: null, repos: null, repo: '', q: '', sort: 'pushed', dir: 'desc', page: 1, per_page: 25, data: null, error: null, busy: false },
     accounts: null, accountSort: { key: 'name', dir: 'asc' }, selAccounts: new Set(), region: '',
     amis: { page: 1, per_page: 25, sort: 'created', dir: 'desc', q: '', scannable: false, data: null, loading: false },
     sel: new Map(), reviewSort: { key: 'name', dir: 'asc' },
@@ -83,12 +84,24 @@
     const c = { CRITICAL: s.critical, HIGH: s.high, MEDIUM: s.medium, LOW: s.low };
     return `<span class="sevs">${SEVS.map((k) => `<button type="button" class="sevbtn" data-act="open-scan" data-scan="${esc(scanId)}" data-sev="${k}"${c[k] ? '' : ' disabled'} title="${k}: ${c[k] || 0}"><i style="background:${SEV_COLOR[k]}"></i>${SEV_SHORT[k]} ${num(c[k])}</button>`).join('')}</span>`;
   }
+  // event handler registry (filled below, dispatched by one delegated listener at the bottom)
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+  const H = {};
+  const on = (name, type, fn) => { H[name] = { type, fn }; };
+
   const incomplete = (r) => (r.warnings || []).some((w) => String(w).startsWith('OS_NOT_DETECTED'));
 
   // ------------------------------------------------------------------ chrome
-  const STEPS = [['accounts', 'Accounts'], ['amis', 'AMIs'], ['review', 'Review'], ['batch', 'Scanning']];
+  const STEPS_AWS = [['source', 'Source'], ['accounts', 'Accounts'], ['amis', 'AMIs'], ['review', 'Review'], ['batch', 'Scanning']];
+  const STEPS_ART = [['source', 'Source'], ['connect', 'Artifactory'], ['images', 'Images'], ['review', 'Review'], ['batch', 'Scanning']];
+  const isArt = () => st.source === 'artifactory';
+  const backHash = () => (isArt() ? '#/images' : '#/amis');
   function stepper(current) {
+    const STEPS = isArt() ? STEPS_ART : STEPS_AWS;
     const sub = {
+      source: st.source ? (isArt() ? 'Artifactory' : 'AWS') : 'choose',
+      connect: st.art.status && st.art.status.connected ? 'connected' : 'sign in',
+      images: st.sel.size ? st.sel.size + ' selected' : 'choose images',
       accounts: st.selAccounts.size ? st.selAccounts.size + ' selected' : 'choose accounts',
       amis: st.sel.size ? st.sel.size + ' selected' : 'choose AMIs',
       review: 'confirm', batch: st.batch.id ? 'live results' : 'not started',
@@ -101,7 +114,7 @@
   }
   const app = () => $('#app');
   function setNav(name) {
-    const map = { scan: ['accounts', 'amis', 'review'], batch: ['batch'], history: ['history', 'scan'], settings: ['settings'] };
+    const map = { scan: ['scan'], batch: ['batch'], history: ['history'], settings: ['settings'] };
     Object.entries({ 'nav-scan': 'scan', 'nav-batch': 'batch', 'nav-history': 'history', 'nav-settings': 'settings' }).forEach(([id, key]) => {
       const el = $('#' + id);
       if (map[key].includes(name)) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
@@ -111,8 +124,158 @@
     if (st.batch.active) a.href = '#/batch/' + st.batch.active;
   }
 
+  // ------------------------------------------------------------------ source (launch page)
+  function viewSource() {
+    setNav('scan');
+    const art = st.cfg.artifactory || {};
+    app().innerHTML = stepper('source') + `
+      <div><h2>What do you want to scan?</h2><p class="lede">Pick where the targets come from. Both end in the same review step and the same results.</p></div>
+      <div class="cards">
+        <button type="button" class="card" data-act="pick-source" data-source="aws"><span class="t">AWS: AMIs and instances</span>
+          <span class="d">Choose accounts from your AWS SSO profiles (sign in with <code>aws sso login</code> or go-aws-sso first), then pick AMIs. The disk is read from its EBS snapshot.</span></button>
+        <button type="button" class="card" data-act="pick-source" data-source="artifactory"${art.enabled === false ? ' disabled' : ''}><span class="t">Artifactory: container images</span>
+          <span class="d">Sign in with an Artifactory identity token, pick Docker images and tags. Layers are read from ${esc(art.url || 'Artifactory')}; nothing is run.</span>
+          ${art.connected ? '<span class="pill done"><span class="dot"></span>connected</span>' : ''}</button>
+      </div>`;
+  }
+
+  // ------------------------------------------------------------------ Artifactory: connect
+  async function viewConnect() {
+    if (!isArt()) { st.sel.clear(); st.source = 'artifactory'; }
+    setNav('scan');
+    app().innerHTML = stepper('connect') + '<p class="muted">Checking the connection...</p>';
+    try { st.art.status = await api('/api/artifactory'); } catch (e) { return fail(e); }
+    drawConnect();
+  }
+  function drawConnect(error) {
+    const a = st.art.status || {};
+    app().innerHTML = stepper('connect') + `
+      <div><h2>Sign in to Artifactory</h2><p class="lede">${esc(a.url || '')}</p></div>
+      ${error ? errBox(error) : ''}
+      ${a.connected ? `<div class="panel"><div><b>Connected</b>${a.user ? ' as ' + esc(a.user) : ''} ${a.source === 'environment' ? '<span class="sub">(token from the server environment, not yet checked)</span>' : ''}</div>
+          <p class="note">The token stays in the server's memory. It is not saved, logged or shown again. Disconnect to forget it.</p>
+          <div class="bar"><button type="button" class="btn" data-act="art-disconnect">Disconnect</button><span class="grow"></span>
+          <a class="btn" href="#/source">Back</a><a class="btn primary" href="#/images">Next: choose images</a></div></div>`
+      : `<div class="panel form">
+          <label>Identity token<input class="field mono" type="password" id="art-token" autocomplete="off" spellcheck="false" placeholder="Paste your identity token" aria-label="Artifactory identity token"></label>
+          <label>User name <span class="sub">(optional: some registries need it to pull images)</span><input class="field" type="text" id="art-user" autocomplete="off" spellcheck="false" placeholder="you@example.com" aria-label="Artifactory user name"></label>
+          <p class="note">Create one in Artifactory under your profile, Identity Tokens. The token is sent to ${esc(a.url || 'Artifactory')} only, and kept in this server's memory until you disconnect or stop the server.</p>
+          <div class="bar"><span class="grow"></span><a class="btn" href="#/source">Back</a><button type="button" class="btn primary" data-act="art-connect"${st.art.busy ? ' disabled' : ''}>${st.art.busy ? 'Connecting...' : 'Connect'}</button></div></div>`}`;
+  }
+  on('pick-source', 'click', (el) => {
+    const next = el.dataset.source;
+    if (st.source !== next) st.sel.clear();
+    st.source = next;
+    location.hash = next === 'artifactory' ? '#/connect' : '#/accounts';
+  });
+  on('art-connect', 'click', async () => {
+    const tokenEl = $('#art-token'), token = tokenEl.value.trim(), user = $('#art-user').value.trim();
+    if (!token) { toast('Paste the identity token first'); return; }
+    st.art.busy = true; drawConnect();
+    try {
+      const r = await api('/api/artifactory/connect', { method: 'POST', body: { token, user } });
+      st.art.repos = r.repos; st.art.status = r; st.art.repo = ''; st.art.data = null; st.art.busy = false;
+      location.hash = '#/images';
+    } catch (e) { st.art.busy = false; drawConnect(e); }
+  });
+  on('art-disconnect', 'click', async () => {
+    try { st.art.status = await api('/api/artifactory/disconnect', { method: 'POST', body: {} }); } catch (e) { toast(e.message); return; }
+    st.art.repos = null; st.art.repo = ''; st.art.data = null; st.sel.clear(); drawConnect();
+  });
+
+  // ------------------------------------------------------------------ Artifactory: images
+  async function viewImages() {
+    if (!isArt()) { st.sel.clear(); st.source = 'artifactory'; }
+    setNav('scan');
+    app().innerHTML = stepper('images') + '<p class="muted">Loading repositories...</p>';
+    try {
+      st.art.status = await api('/api/artifactory');
+      if (!st.art.status.connected) { location.hash = '#/connect'; return; }
+      if (!st.art.repos) st.art.repos = (await api('/api/artifactory/repos')).repos;
+    } catch (e) {
+      if (e.code === 'AUTH_FAILED' || e.code === 'NOT_CONNECTED') { st.art.status = null; location.hash = '#/connect'; return; }
+      app().innerHTML = stepper('images') + errBox(e) + '<div class="bar"><a class="btn" href="#/connect">Back</a><button type="button" class="btn" data-act="reload">Try again</button></div>'; return;
+    }
+    const a = st.art;
+    if (!a.repo || !a.repos.some((r) => r.key === a.repo)) a.repo = a.repos.length ? a.repos[0].key : '';
+    app().innerHTML = stepper('images') + `
+      <div class="bar"><div class="grow"><h2>Choose images to scan</h2>
+        <p class="lede">Newest first. You can select up to ${st.cfg.max_selection}; they are scanned ${st.cfg.max_parallel} at a time.</p></div>
+        <button type="button" class="btn" data-act="img-refresh">Reload from Artifactory</button></div>
+      ${a.repos.length ? `<div class="filters"><label>Repository <select class="field" data-act="img-repo" aria-label="Docker repository">${a.repos.map((r) => `<option value="${esc(r.key)}"${r.key === a.repo ? ' selected' : ''}>${esc(r.key)} (${esc(r.type)})</option>`).join('')}</select></label>
+        <input class="field" type="search" id="img-q" placeholder="Filter by image name or tag" value="${esc(a.q)}" data-act="img-q" aria-label="Filter images"></div>`
+        : '<div class="banner warn"><b>No Docker repositories are visible to this token</b><span class="note">Check that the user who owns the token has read access to a Docker repository.</span></div>'}
+      <div id="img-errors"></div>
+      ${sortSelect([['pushed', 'Pushed'], ['image', 'Image'], ['tag', 'Tag'], ['last_scanned', 'Last scanned'], ['last_total', 'Findings']], { key: a.sort, dir: a.dir }, 'img-sort')}
+      <div id="img-list" class="list"></div><div id="img-pager"></div><div id="img-sel" class="bar"></div>`;
+    if (a.repos.length) await loadImages();
+  }
+  async function loadImages(refresh) {
+    const a = st.art;
+    if (!$('#img-list')) return;
+    const seq = (a.seq = (a.seq || 0) + 1);
+    $('#img-list').innerHTML = empty('Loading images from Artifactory...');
+    try {
+      const data = await api('/api/artifactory/images?' + qs({ repo: a.repo, q: a.q, sort: a.sort, dir: a.dir, page: a.page, per_page: a.per_page, refresh }));
+      if (seq !== a.seq) return;
+      a.data = data; a.page = data.page;
+    } catch (e) {
+      if (seq !== a.seq || !$('#img-list')) return;
+      if (e.code === 'AUTH_FAILED' || e.code === 'NOT_CONNECTED') { st.art.status = null; st.art.repos = null; location.hash = '#/connect'; toast(e.message); return; }
+      $('#img-list').innerHTML = ''; $('#img-errors').innerHTML = errBox(e); return;
+    }
+    drawImageList();
+  }
+  const imgKey = (r) => 'art|' + r.repo + '|' + r.image + '|' + r.tag;
+  function drawImageList() {
+    const d = st.art.data, a = st.art;
+    if (!d || !$('#img-list')) return;
+    const srt = { key: a.sort, dir: a.dir };
+    $('#img-errors').innerHTML = (d.truncated ? `<div class="banner warn"><b>Showing the newest ${num(d.max_rows)} images only</b><span class="note">Type part of an image name or tag in the filter to narrow the list.</span></div>` : '')
+      + d.notes.map((n) => `<div class="banner warn"><span class="note">${esc(n)}</span></div>`).join('');
+    const full = st.sel.size >= st.cfg.max_selection;
+    $('#img-list').innerHTML = `<div class="row head g-img"><span></span>${th('Image', 'image', srt, 'img-sort')}${th('Pushed', 'pushed', srt, 'img-sort')}<span class="thp">Platform</span>${th('Last scan', 'last_scanned', srt, 'img-sort')}</div>`
+      + (d.rows.length ? d.rows.map((r) => {
+        const k = imgKey(r), checked = st.sel.has(k), blocked = full && !checked, last = r.last;
+        return `<label class="row g-img${blocked ? ' off' : ''}">
+          <input type="checkbox" data-act="img-toggle" data-key="${esc(k)}"${checked ? ' checked' : ''}${blocked ? ' disabled' : ''}>
+          <span class="first"><span class="name">${esc(r.image)}</span> <span class="mono">:${esc(r.tag)}</span></span>
+          <span data-l="Pushed">${esc(fmtDate(r.pushed))}</span>
+          <span data-l="Platform">${r.multi_arch ? '<span class="pill warn" title="Several platforms: trivy scans the one matching the server">multi-arch</span>' : '<span class="sub">single</span>'}</span>
+          <span data-l="Last scan">${last ? `${pill(last.status)} ${last.status === 'done' ? sevButtons(last, last.scan_id) : ''}<br><span class="sub">${esc(fmtTime(last.started_at))}</span>` : '<span class="sub">never</span>'}</span></label>`;
+      }).join('') : empty(a.q ? 'No images match this filter.' : 'No tagged images in this repository.'));
+    $('#img-pager').innerHTML = pager(d, 'img');
+    const n = st.sel.size;
+    $('#img-sel').innerHTML = `<span class="grow sel-summary${full ? ' full' : ''}">${n} of ${st.cfg.max_selection} selected${full ? ' (limit reached)' : ''}</span>
+      <button type="button" class="btn" data-act="img-clear"${n ? '' : ' disabled'}>Clear</button><a class="btn" href="#/connect">Back</a>
+      <button type="button" class="btn primary" data-act="amis-next"${n ? '' : ' disabled'}>Next: review</button>`;
+    const sp = $('.stepper .step[aria-current="step"] .s'); if (sp) sp.textContent = n ? n + ' selected' : 'choose images';
+  }
+  const reloadImages = (reset) => { if (reset) st.art.page = 1; loadImages(); };
+  const imgSort = () => ({ get key() { return st.art.sort; }, set key(v) { st.art.sort = v; }, get dir() { return st.art.dir; }, set dir(v) { st.art.dir = v; } });
+  on('img-refresh', 'click', () => loadImages(true));
+  on('img-repo', 'change', (el) => { st.art.repo = el.value; st.art.page = 1; st.sel.clear(); loadImages(); });
+  on('img-q', 'input', debounce((el) => { st.art.q = el.value.trim(); reloadImages(true); }, 400));
+  on('img-sort', 'click', (el) => { toggleSort(imgSort(), el.dataset.key, el.dataset.key === 'pushed' ? 'desc' : 'asc'); reloadImages(true); });
+  on('img-sort-select', 'change', (el) => { st.art.sort = el.value; st.art.dir = el.value === 'pushed' ? 'desc' : 'asc'; reloadImages(true); });
+  on('img-sort-dir', 'click', () => { st.art.dir = st.art.dir === 'asc' ? 'desc' : 'asc'; reloadImages(true); });
+  on('img-per', 'change', (el) => { st.art.per_page = Number(el.value); reloadImages(true); });
+  on('img-prev', 'click', () => { st.art.page = Math.max(1, st.art.page - 1); reloadImages(); });
+  on('img-next', 'click', () => { st.art.page += 1; reloadImages(); });
+  on('img-clear', 'click', () => { st.sel.clear(); drawImageList(); });
+  on('img-toggle', 'change', (el) => {
+    const r = st.art.data.rows.find((x) => imgKey(x) === el.dataset.key);
+    if (!r) return;
+    if (el.checked) {
+      if (st.sel.size >= st.cfg.max_selection) { el.checked = false; toast('Limit of ' + st.cfg.max_selection + ' reached'); return; }
+      st.sel.set(el.dataset.key, { source: 'artifactory', repo: r.repo, image: r.image, tag: r.tag, image_id: r.target.replace(/^image:/, ''), account_name: 'Artifactory', region: r.repo, label: r.image + ':' + r.tag, created: r.pushed, multi_arch: r.multi_arch });
+    } else st.sel.delete(el.dataset.key);
+    drawImageList();
+  });
+
   // ------------------------------------------------------------------ accounts
   async function viewAccounts() {
+    if (st.source !== 'aws') { st.sel.clear(); st.source = 'aws'; }
     setNav('scan');
     app().innerHTML = stepper('accounts') + '<p class="muted">Loading accounts...</p>';
     try {
@@ -129,7 +292,7 @@
     app().innerHTML = stepper('accounts') + `
       <div class="bar"><div class="grow"><h2>Choose AWS accounts</h2>
         <p class="lede">Accounts from ${esc(st.cfg.accounts_source)}. A scan uses the account's own profile. AMIs are listed per region.</p></div>
-        <button type="button" class="btn" data-act="accounts-refresh">Refresh list</button></div>
+        <a class="btn" href="#/source">Change source</a><button type="button" class="btn" data-act="accounts-refresh">Refresh list</button></div>
       <div class="filters"><label>Region <input class="field mono" id="region" value="${esc(st.region)}" size="14" spellcheck="false" data-act="region"></label>
         <span class="note">${usable} of ${st.accounts.length} accounts can be scanned from here</span></div>
       ${sortSelect([['name', 'Name'], ['id', 'Account id'], ['profile', 'Profile']], st.accountSort, 'acct-sort')}
@@ -210,36 +373,40 @@
   // ------------------------------------------------------------------ review
   function viewReview() {
     setNav('scan');
-    if (!st.sel.size) { location.hash = '#/amis'; return; }
+    if (!st.sel.size) { location.hash = backHash(); return; }
     drawReview();
   }
   function drawReview(error) {
     const rows = sortRows([...st.sel.entries()].map(([k, v]) => Object.assign({ key: k }, v)), st.reviewSort, {
       name: (r) => (r.label || '').toLowerCase(), account: (r) => r.account_name.toLowerCase(), created: (r) => r.created || '', size: (r) => r.size_gb || 0,
     });
-    const enc = rows.filter((r) => r.encrypted).length;
+    const enc = rows.filter((r) => r.encrypted).length, art = isArt(), noun = art ? 'image' : 'AMI', multi = rows.filter((r) => r.multi_arch).length;
     app().innerHTML = stepper('review') + `
-      <div><h2>Review</h2><p class="lede">${rows.length} AMI${rows.length === 1 ? '' : 's'} will be scanned, ${st.cfg.max_parallel} at a time. A scan reads the root snapshot only; nothing is changed in your accounts (scans of instances take a temporary snapshot).</p></div>
+      <div><h2>Review</h2><p class="lede">${rows.length} ${noun}${rows.length === 1 ? '' : 's'} will be scanned, ${st.cfg.max_parallel} at a time. ${art ? 'A scan pulls the image layers from Artifactory and reads them; nothing is run and nothing is changed in Artifactory.' : 'A scan reads the root snapshot only; nothing is changed in your accounts (scans of instances take a temporary snapshot).'}</p></div>
       ${error ? errBox(error) : ''}
       ${st.cfg.memory && st.cfg.memory.too_many ? memoryBanner(st.cfg.memory, st.cfg.max_parallel) : ''}
+      ${multi ? `<div class="banner warn"><b>${multi} multi-arch image${multi === 1 ? '' : 's'} selected</b><span class="note">Trivy scans the platform that matches the machine the server runs on (linux/arm64 on an Apple-silicon Mac, linux/amd64 on most servers). Run the server on the architecture you deploy to.</span></div>` : ''}
       ${enc ? `<div class="banner warn"><b>${enc} encrypted AMI${enc === 1 ? '' : 's'} selected</b><span class="note">Encrypted snapshots need KMS access for the scanner. If one fails with ACCESS_DENIED, that is why; the other scans continue.</span></div>` : ''}
-      ${sortSelect([['name', 'AMI'], ['account', 'Account'], ['created', 'Created'], ['size', 'Size']], st.reviewSort, 'rev-sort')}
-      <div class="list"><div class="row head g-rev">${th('AMI', 'name', st.reviewSort, 'rev-sort')}${th('Account', 'account', st.reviewSort, 'rev-sort')}${th('Created', 'created', st.reviewSort, 'rev-sort')}${th('GiB', 'size', st.reviewSort, 'rev-sort')}<span></span></div>
+      ${sortSelect([['name', art ? 'Image' : 'AMI'], ['account', art ? 'Source' : 'Account'], ['created', art ? 'Pushed' : 'Created'], ['size', 'Size']], st.reviewSort, 'rev-sort')}
+      <div class="list"><div class="row head g-rev">${th(noun === 'AMI' ? 'AMI' : 'Image', 'name', st.reviewSort, 'rev-sort')}${th(art ? 'Source' : 'Account', 'account', st.reviewSort, 'rev-sort')}${th(art ? 'Pushed' : 'Created', 'created', st.reviewSort, 'rev-sort')}${th('GiB', 'size', st.reviewSort, 'rev-sort')}<span></span></div>
       ${rows.map((r) => `<div class="row g-rev"><span class="first"><span class="name">${esc(r.label || '(no name)')}</span><br><span class="mono sub">${esc(r.image_id)}</span></span>
         <span data-l="Account">${esc(r.account_name)} <span class="sub">${esc(r.region)}</span></span><span data-l="Created">${esc(fmtDate(r.created))}</span><span data-l="GiB">${esc(r.size_gb == null ? '-' : r.size_gb)}</span>
         <button type="button" class="linkbtn" data-act="rev-remove" data-key="${esc(r.key)}" aria-label="Remove ${esc(r.image_id)}">Remove</button></div>`).join('')}</div>
       <div class="bar"><span class="grow note">Limits: ${st.cfg.max_selection} per batch, ${st.cfg.max_parallel} in parallel. Only one batch runs at a time.</span>
-        <a class="btn" href="#/amis">Back</a><button type="button" class="btn primary" data-act="start">Start scanning</button></div>`;
+        <a class="btn" href="${backHash()}">Back</a><button type="button" class="btn primary" data-act="start">Start scanning</button></div>`;
   }
   async function startBatch(btn) {
     btn.disabled = true;
     try {
-      const targets = [...st.sel.values()].map((v) => ({ image_id: v.image_id, account_id: v.account_id, region: v.region, label: v.label }));
+      const targets = [...st.sel.values()].map((v) => (v.source === 'artifactory'
+        ? { source: 'artifactory', repo: v.repo, image: v.image, tag: v.tag, label: v.label }
+        : { image_id: v.image_id, account_id: v.account_id, region: v.region, label: v.label }));
       const b = await api('/api/batches', { method: 'POST', body: { targets } });
       st.sel.clear(); st.batch.id = b.id; st.batch.active = b.id; st.batch.data = b;
       location.hash = '#/batch/' + b.id;
     } catch (e) {
       drawReview(e);
+      if (e.code === 'NOT_CONNECTED' || e.code === 'AUTH_FAILED') { st.art.status = null; st.art.repos = null; }
       if (e.code === 'BATCH_RUNNING') {
         try { const l = await api('/api/batches'); const r = l.batches.find((x) => x.status === 'running'); if (r) { st.batch.active = r.id; setNav('scan'); toast('A batch is already running: see the Running tab.'); } } catch (_) { /* ignore */ }
       }
@@ -495,9 +662,6 @@
   }
 
   // ------------------------------------------------------------------ events
-  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
-  const H = {};
-  const on = (name, type, fn) => { H[name] = { type, fn }; };
 
   on('accounts-refresh', 'click', async () => { try { st.accounts = (await api('/api/accounts?refresh=1')).accounts; drawAccounts(); } catch (e) { toast(e.message); } });
   on('acct-sort', 'click', (el) => { toggleSort(st.accountSort, el.dataset.key); drawAccounts(); });
@@ -535,7 +699,7 @@
   on('rev-sort', 'click', (el) => { toggleSort(st.reviewSort, el.dataset.key); drawReview(); });
   on('rev-sort-select', 'change', (el) => { st.reviewSort.key = el.value; drawReview(); });
   on('rev-sort-dir', 'click', () => { st.reviewSort.dir = st.reviewSort.dir === 'asc' ? 'desc' : 'asc'; drawReview(); });
-  on('rev-remove', 'click', (el) => { st.sel.delete(el.dataset.key); if (st.sel.size) drawReview(); else location.hash = '#/amis'; });
+  on('rev-remove', 'click', (el) => { st.sel.delete(el.dataset.key); if (st.sel.size) drawReview(); else location.hash = backHash(); });
   on('start', 'click', (el) => startBatch(el));
 
   on('dash-sort', 'click', (el) => { toggleSort(st.batch.sort, el.dataset.key); drawBatch(); });
@@ -663,8 +827,11 @@
 
   async function route() {
     stopPoll();
-    const parts = (location.hash || '#/accounts').replace(/^#\/?/, '').split('/');
-    const [view, arg] = [parts[0] || 'accounts', parts[1] ? decodeURIComponent(parts[1]) : ''];
+    const parts = (location.hash || '#/source').replace(/^#\/?/, '').split('/');
+    const [view, arg] = [parts[0] || 'source', parts[1] ? decodeURIComponent(parts[1]) : ''];
+    if (view === 'source') return viewSource();
+    if (view === 'connect') return viewConnect();
+    if (view === 'images') return viewImages();
     if (view === 'accounts') return viewAccounts();
     if (view === 'amis') return viewAmis();
     if (view === 'review') return viewReview();
@@ -672,7 +839,7 @@
     if (view === 'history') return viewHistory();
     if (view === 'settings') return viewSettings();
     if (view === 'scan' && arg) return viewScan(arg);
-    location.hash = '#/accounts';
+    location.hash = '#/source';
   }
 
   function applyTheme(mode) {

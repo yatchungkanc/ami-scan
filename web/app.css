@@ -95,6 +95,7 @@ label.row:hover { background: var(--surface-2); }
 .sub { color: var(--muted); font-size: 12.5px; }
 .g-acct { grid-template-columns: 24px minmax(0, 1.6fr) minmax(0, 1.1fr) minmax(0, 1.4fr) 90px; }
 .g-ami { grid-template-columns: 24px minmax(0, 2fr) minmax(0, 1fr) 150px minmax(0, 1fr) 60px 70px minmax(0, 1.8fr); }
+.g-img { grid-template-columns: 24px minmax(0, 2.4fr) 150px 100px minmax(0, 1.8fr); }
 .g-rev { grid-template-columns: minmax(0, 2fr) minmax(0, 1.1fr) 150px 90px 40px; }
 .g-dash { grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr) 100px minmax(0, 1.9fr) minmax(0, 1.8fr); }
 .g-hist { grid-template-columns: 130px minmax(0, 1.8fr) minmax(0, 1fr) 90px 100px minmax(0, 1.9fr) 70px 70px; }
@@ -174,3 +175,11 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .set .src.saved { background: var(--accent-soft); color: var(--accent); }
 .set.bad input.field { border-color: var(--crit); }
 @media (max-width: 720px) { .set { grid-template-columns: minmax(0, 1fr); } }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+.card { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; cursor: pointer; font: inherit; color: inherit; }
+.card:hover, .card:focus-visible { border-color: var(--accent); background: var(--accent-soft); }
+.card .t { font-size: 17px; font-weight: 600; }
+.card .d { color: var(--muted); font-size: 13px; }
+.panel.form { display: flex; flex-direction: column; gap: 12px; max-width: 560px; }
+.panel.form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }

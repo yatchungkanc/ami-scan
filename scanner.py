@@ -58,6 +58,9 @@ class ScanSettings:
     skip_db_update: bool = False          # set by the batch runner after it primes the DB once
     scan_timeout_s: int = 3600            # vm mode: kill trivy after this long
     meta: dict = field(default_factory=dict)   # free-form key=value pairs copied into result.json (account, label, ...)
+    # image scans: environment variables (TRIVY_USERNAME/TRIVY_PASSWORD or TRIVY_REGISTRY_TOKEN) for the registry.
+    # Secret: kept out of repr and comparisons, never written to result.json.
+    registry_env: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass
@@ -195,6 +198,14 @@ _TRIVY_DIAGNOSES = [
      "a TLS certificate could not be verified (a proxy that inspects traffic is the usual cause)",
      "Give the scanner your proxy's root CA: in the container mount it (see RUNBOOK 'TLS inspection'); "
      "on a Mac install it in the system trust store."),
+    (r"UNAUTHORIZED|401 Unauthorized|authentication required|unauthorized: ",
+     "the registry refused the credentials",
+     "Connect to Artifactory again with a fresh identity token (it may have expired), and check that the user can read the repository. "
+     "If the token worked for listing but not for pulling, the registry may need the user name too."),
+    (r"MANIFEST_UNKNOWN|manifest unknown|NAME_UNKNOWN|DENIED|403 Forbidden",
+     "the registry has no such image, or this user may not read it",
+     "Check the image and tag still exist, that the Docker host in the reference is the registry's own hostname "
+     "(AMI_SCAN_ARTIFACTORY_DOCKER_HOST), and the user's permissions."),
     (r"failed to download vulnerability DB|OCI repository error|trivy-db",
      "the vulnerability database could not be downloaded",
      "Check outbound access to mirror.gcr.io and ghcr.io (NAT, firewall, proxy)."),
@@ -334,6 +345,13 @@ def run_vm(settings, session, snap, outdir, ctx):
     env = os.environ.copy()
     if settings.profile:
         env["AWS_PROFILE"] = settings.profile
+    _exec_trivy(cmd, env, settings, outdir, cache_dir, ctx)
+
+
+def _exec_trivy(cmd, env, settings, outdir, cache_dir, ctx, secrets=()):
+    """Run one trivy process to completion (shared by vm and image scans): watch for cancel and timeout, record
+    peak memory and DB provenance, remove the private cache, and raise ScannerError with a diagnosis on failure.
+    `secrets` are strings (registry tokens) scrubbed from trivy.log afterwards."""
     logfile = outdir / "trivy.log"
     ctx.stage("scan", None, "running: " + " ".join(cmd))
 
@@ -366,6 +384,7 @@ def run_vm(settings, session, snap, outdir, ctx):
     finally:
         _record_db_provenance(ctx.result, cache_dir)  # before the cache (and the links to the shared DBs) is removed
         remove_scan_cache(cache_dir)
+        _scrub(logfile, secrets)
     if peak:
         ctx.result.peak_mem_mb = peak
         log(f"trivy peak memory {peak} MB", ctx.result.target)
@@ -374,6 +393,53 @@ def run_vm(settings, session, snap, outdir, ctx):
         msg = f"trivy exited with code {rc}" + (f": {reason}" if reason else "")
         raise ScannerError(msg, stage="scan", detail=_tail_file(logfile),
                            hint=(hint + " " if hint else "") + f"Full log: {logfile}")
+
+
+def _scrub(path, secrets):
+    """Replace every secret in a log file with ***. Best effort: a log we cannot rewrite is removed instead."""
+    secrets = [x for x in secrets if x]
+    if not secrets:
+        return
+    try:
+        text = Path(path).read_text(errors="replace")
+        if any(x in text for x in secrets):
+            for x in secrets:
+                text = text.replace(x, "***")
+            Path(path).write_text(text)
+    except OSError:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Container images (Artifactory): trivy image, pulled straight from the registry
+# --------------------------------------------------------------------------
+def run_image(settings, ref, outdir, ctx):
+    """`trivy image --image-src remote <ref>`: no Docker daemon, nothing is run, layers are only read.
+    Registry credentials go to trivy through its environment, never on the command line."""
+    import artifactory  # here, not at the top: keeps the AWS scanning path free of it
+    cache_dir = outdir / "trivy-cache"
+    db_linked, java_linked = make_scan_cache(cache_dir)
+    cmd = ["trivy", "image", "--image-src", "remote", "--scanners", "vuln", "--format", "json",
+           "--output", str(outdir / "findings.json"), "--cache-dir", str(cache_dir), "--debug"]
+    if db_linked or settings.skip_db_update:
+        cmd.append("--skip-db-update")
+    if java_linked:
+        cmd.append("--skip-java-db-update")
+    cmd.append(ref)
+    env = os.environ.copy()
+    for k in ("TRIVY_USERNAME", "TRIVY_PASSWORD", "TRIVY_REGISTRY_TOKEN"):
+        env.pop(k, None)   # only the credentials chosen for this reference are used
+    creds = dict(settings.registry_env or {}) or artifactory.credentials_from_env(ref)
+    env.update(creds)
+    _exec_trivy(cmd, env, settings, outdir, cache_dir, ctx, secrets=list(creds.values()))
+
+
+def safe_name(text, limit=80):
+    """A file-system safe version of an image reference, for the result directory name."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_")[:limit] or "image"
 
 
 # --------------------------------------------------------------------------
@@ -637,3 +703,64 @@ def scan_ami(target, settings, *, progress=None, cancel=None, scan_id=None):
             except Exception:  # noqa: BLE001
                 pass
     return result
+
+
+OS_NOT_DETECTED_IMAGE = (
+    "OS_NOT_DETECTED: trivy found no operating system package database in this image (a distroless or scratch "
+    "image, or a base it does not know), so only language packages were checked. A low count means 'not scanned', "
+    "not 'clean'.")
+
+
+def scan_image(target, settings, *, progress=None, cancel=None, scan_id=None):
+    """Scan one container image, target 'image:<host>/<repo>/<image>:<tag>'. Same contract as scan_ami:
+    always returns a ScanResult, never raises for scan problems."""
+    import artifactory
+    scan_id = scan_id or uuid.uuid4().hex[:8]
+    outdir = Path(settings.outdir) / f"{safe_name(target[len(artifactory.IMAGE_PREFIX):])}-{scan_id}"
+    result = ScanResult(target=target, scan_id=scan_id, mode="image",
+                        status="running", outdir=str(outdir), started_at=time.time(),
+                        meta=dict(settings.meta or {}))
+    ctx = ScanContext(result, progress, cancel)
+    try:
+        ref = artifactory.image_ref(target)
+        outdir.mkdir(parents=True, exist_ok=True)
+        ctx.stage("resolve", 2, "starting")
+        ctx.check_cancel()
+        run_image(settings, ref, outdir, ctx)
+        ctx.stage("parse", 95, "parsing findings")
+        summarise(outdir, result)
+        result.warnings = [OS_NOT_DETECTED_IMAGE if w.startswith("OS_NOT_DETECTED") else w for w in result.warnings]
+        result.status = "done"
+    except BaseException as e:  # noqa: BLE001  (KeyboardInterrupt is re-raised below)
+        if isinstance(e, ValueError):
+            e = TargetError(str(e), stage=result.stage)
+        err = classify(e, result.stage)
+        result.error = {**err.to_dict(), "detail": err.detail}
+        result.status = "cancelled" if isinstance(err, Cancelled) else "failed"
+        log(f"{result.status}: [{err.code}] {err.message}", target)
+        if err.detail:
+            log("detail:\n" + err.detail, target)
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            raise
+    finally:
+        result.finished_at = time.time()
+        result.stage = "done" if result.status == "done" else result.stage
+        result.pct = 100 if result.status == "done" else result.pct
+        try:
+            outdir.mkdir(parents=True, exist_ok=True)
+            (outdir / "result.json").write_text(json.dumps(result.to_dict(), indent=2))
+        except OSError as e:
+            log(f"could not write result.json: {e}", target)
+        if progress:
+            try:
+                progress(result)
+            except Exception:  # noqa: BLE001
+                pass
+    return result
+
+
+def scan_target(target, settings, **kw):
+    """Scan an AWS target (ami-/i-) or an Artifactory image (image:...): picks scan_ami or scan_image."""
+    if isinstance(target, str) and target.startswith("image:"):
+        return scan_image(target, settings, **kw)
+    return scan_ami(target, settings, **kw)

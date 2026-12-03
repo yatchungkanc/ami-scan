@@ -59,11 +59,28 @@ A scan of one RHEL 8.10 AMI takes about 14 minutes from a laptop (almost all of 
 .venv/bin/python webapp.py        # http://127.0.0.1:8080
 ```
 
-Flow: accounts, AMIs (sortable, filterable, paged, up to 10 selected), review, start, live dashboard (with cancel), then History and per-scan findings (severity chips, fixable-only, CVE and package filters, CSV download, comparison with other scans of the same AMI). A Settings page controls parallelism, retries, time limit, database freshness and default region.
+The first page asks what to scan: **AWS** (AMIs and instances) or **Artifactory** (container images). Both end in the same review, dashboard and results.
+
+AWS flow: accounts, AMIs (sortable, filterable, paged, up to 10 selected), review, start, live dashboard (with cancel), then History and per-scan findings (severity chips, fixable-only, CVE and package filters, CSV download, comparison with other scans of the same AMI). A Settings page controls parallelism, retries, time limit, database freshness and default region.
 
 - Accounts come from `AMI_SCAN_ACCOUNTS=auto|profiles|current|<json file>`.
 - One batch runs at a time; scans run inside the web process.
 - Binds to loopback only unless `AMI_SCAN_UI_TOKEN` is set. There is no other authentication: **never expose the port publicly.**
+
+## Artifactory (container images)
+
+Sign in to Artifactory in the console with an identity token (Artifactory, your profile, Identity Tokens), pick a Docker repository, select images and tags, and scan them. Each scan runs `trivy image --image-src remote`: layers are read from the registry, nothing is run.
+
+```bash
+export ARTIFACTORY_TOKEN=...                       # identity token; never a command-line argument
+.venv/bin/python artifactory.py repos              # Docker repositories this token can see
+.venv/bin/python artifactory.py images my-docker-local --q payments
+.venv/bin/python ami_scan.py image:my-docker-local.rt.artifactory.tio.systems/team/app:1.4.2   # CLI scan; can be mixed with ami- ids
+```
+
+- `AMI_SCAN_ARTIFACTORY_URL` (default `https://rt.artifactory.tio.systems`) and `AMI_SCAN_ARTIFACTORY_DOCKER_HOST` (registry host in image references; default `{repo}.<host of the URL>`, Artifactory's sub-domain method, i.e. `my-docker-local.rt.artifactory.tio.systems/team/app:1.4.2`; a value without `{repo}` selects the repository-path method `<host>/<repo>/<image>`) are set on the server, never by the browser, so a token can only be sent to that host.
+- The token is held in the server's memory only (not written to disk, logs or results). `ARTIFACTORY_TOKEN` / `ARTIFACTORY_USER` in the server environment connect at start-up. Whoever can open the console shares that connection.
+- Docker repositories only (local, remote, virtual). Other package types are not listed.
 
 ## Container and AWS deployment
 
@@ -98,6 +115,7 @@ SQLite (`<outdir>/scans.db`) with `scans` (one row per attempt, failures include
 | `store.py` | SQLite result store |
 | `publish.py` | S3 upload and progress file |
 | `fargate_scan.py` | One scan as a Fargate task (not yet wired into the console) |
+| `artifactory.py` | Artifactory client and connection (repositories, images, credentials); `python artifactory.py repos` |
 | `webapp.py`, `accounts.py`, `inventory.py`, `settings.py`, `web/` | Web console |
 | `deploy/aws/` | AWS CLI deployment scripts |
 

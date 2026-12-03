@@ -16,6 +16,7 @@ Safety
 """
 import argparse
 import csv
+import dataclasses
 import hmac
 import io
 import json
@@ -30,13 +31,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import artifactory
 import inventory
 import trivydb
 from accounts import ACCOUNT_ID, Accounts
+from artifactory import ArtifactoryError, Connection
 from batch import BatchRunner, Target
 from errors import LimitError, ScanError, classify
 from publish import upload_results
-from scanner import ScanSettings, log, scan_ami
+from scanner import ScanSettings, log, scan_target
 from settings import SPEC, SettingsError, SettingsStore, machine_memory_mb, recommended_parallel
 from store import Store
 
@@ -62,8 +65,9 @@ class ApiError(Exception):
 class BatchManager:
     """Owns the single active batch and remembers recent ones for the dashboard."""
 
-    def __init__(self, store, outdir, accounts, settings, scan_fn=scan_ami, upload_uri=None):
+    def __init__(self, store, outdir, accounts, settings, scan_fn=scan_target, upload_uri=None, artifactory_conn=None):
         self.store, self.outdir, self.accounts = store, Path(outdir), accounts
+        self.artifactory = artifactory_conn
         self.settings, self.scan_fn = settings, scan_fn   # settings: SettingsStore, read again at every batch start
         self.upload_uri = upload_uri
         self._lock = threading.Lock()
@@ -117,9 +121,20 @@ class BatchManager:
                            "Deselect some AMIs, or raise the limit on the Settings page.")
         targets, metas = [], {}
         batch_id = uuid.uuid4().hex[:8]
+        registry_env = {}
         for it in items:
             if not isinstance(it, dict):
                 raise ApiError(400, "BAD_REQUEST", "each target must be an object")
+            source = it.get("source") or "aws"
+            if source == "artifactory":
+                t, meta = self._image_target(it, batch_id)
+                if not registry_env:
+                    registry_env = self.artifactory.credentials(artifactory.image_ref(t.id))
+                targets.append(t)
+                metas[t.key] = meta
+                continue
+            if source != "aws":
+                raise ApiError(400, "BAD_REQUEST", f"unknown source: {str(source)[:20]!r}")
             image_id, account_id, region = it.get("image_id"), it.get("account_id"), it.get("region")
             if not isinstance(image_id, str) or not TARGET_ID.match(image_id):
                 raise ApiError(400, "BAD_REQUEST", f"bad image id: {str(image_id)[:40]!r}")
@@ -136,6 +151,8 @@ class BatchManager:
             targets.append(t)
             metas[t.key] = {"batch_id": batch_id, "account_id": account_id, "account_name": acct["name"] or acct["profile"] or account_id,
                             "region": region, "label": str(it.get("label") or "")[:200]}
+        if registry_env:
+            scan_settings = dataclasses.replace(scan_settings, registry_env=registry_env)
         with self._lock:
             if self._db_lock.locked():
                 raise ApiError(409, "DB_REFRESHING", "the vulnerability database is being refreshed",
@@ -161,6 +178,19 @@ class BatchManager:
         runner.on_update = lambda snap: self.store.record_snapshot(snap, seen, ordered)
         threading.Thread(target=self._run, args=(rec, seen), name=f"batch-{batch_id}", daemon=True).start()
         return self.view(rec)
+
+    def _image_target(self, it, batch_id):
+        if self.artifactory is None:
+            raise ApiError(400, "NO_ARTIFACTORY", "Artifactory is not configured on this server")
+        if not self.artifactory.status()["connected"]:
+            raise ApiError(409, "NOT_CONNECTED", "not connected to Artifactory", "Paste an identity token on the Artifactory page.")
+        try:
+            tid = self.artifactory.target_for(it.get("repo"), it.get("image"), it.get("tag"))
+        except ArtifactoryError as e:
+            raise ApiError(e.status, e.code, e.message, e.hint) from e
+        label = str(it.get("label") or f"{it['image']}:{it['tag']}")[:200]
+        return Target(tid), {"batch_id": batch_id, "account_id": "artifactory", "account_name": "Artifactory",
+                             "region": "", "label": label}
 
     def note_db_check(self, st):
         """Remember the outcome of the latest DB refresh (a batch start or the Refresh button) for the Settings page."""
@@ -216,8 +246,10 @@ class BatchManager:
 
 # --------------------------------------------------------------------------- application
 class App:
-    def __init__(self, outdir, accounts, store, batches, token=None, allowed_hosts=(), ami_loader=None):
+    def __init__(self, outdir, accounts, store, batches, token=None, allowed_hosts=(), ami_loader=None, artifactory_conn=None):
         self.outdir, self.accounts, self.store, self.batches = Path(outdir), accounts, store, batches
+        self.artifactory = artifactory_conn
+        self.image_cache = inventory.AmiCache()   # (repo, filter) -> (rows, notes, truncated)
         self.token = token
         self.allowed_hosts = {"localhost", "127.0.0.1", "[::1]", "::1"} | set(allowed_hosts)
         self.ami_cache = inventory.AmiCache()
@@ -234,7 +266,8 @@ class App:
                 return 200, {"max_parallel": v["max_parallel"], "max_selection": v["max_selection"],
                              "default_region": self.default_region(), "mode": "vm",
                              "accounts_source": self.accounts.kind, "upload": bool(self.batches.upload_uri),
-                             "auth": bool(self.token), "memory": self.memory_facts(v["max_parallel"])}
+                             "auth": bool(self.token), "memory": self.memory_facts(v["max_parallel"]),
+                             "artifactory": self.artifactory_status()}
             if path == "/api/settings":
                 return 200, self.settings_view()
             if path == "/api/db":
@@ -243,6 +276,12 @@ class App:
                 return 200, {"accounts": self.accounts.list(refresh=_flag(q, "refresh"))}
             if path == "/api/amis":
                 return 200, self.amis(q)
+            if path == "/api/artifactory":
+                return 200, self.artifactory_status()
+            if path == "/api/artifactory/repos":
+                return 200, {"repos": self.artifactory_call(lambda c: c.repositories(refresh=_flag(q, "refresh")))}
+            if path == "/api/artifactory/images":
+                return 200, self.artifactory_images(q)
             if path == "/api/batches":
                 return 200, {"batches": self.batches.list()}
             m = re.fullmatch(r"/api/batches/([0-9a-f]{8})", path)
@@ -291,12 +330,61 @@ class App:
             if path == "/api/settings/reset":
                 self.batches.settings.reset()
                 return 200, self.settings_view()
+            if path == "/api/artifactory/connect":
+                b = body or {}
+                repos = self.artifactory_call(lambda c: c.connect(b.get("token"), b.get("user")))
+                self.image_cache = inventory.AmiCache()
+                return 200, dict(self.artifactory_status(), repos=repos)
+            if path == "/api/artifactory/disconnect":
+                if self.artifactory:
+                    self.artifactory.disconnect()
+                    self.image_cache = inventory.AmiCache()
+                return 200, self.artifactory_status()
             if path == "/api/batches":
                 return 201, self.batches.start((body or {}).get("targets"))
             m = re.fullmatch(r"/api/batches/([0-9a-f]{8})/cancel", path)
             if m:
                 return 200, self.batches.cancel(m.group(1))
         raise ApiError(404, "NOT_FOUND", f"no route for {method} {path}")
+
+    # ---- Artifactory ----
+    def artifactory_status(self):
+        """Connection facts for the page. Never contains the token."""
+        if self.artifactory is None:
+            return {"enabled": False, "connected": False}
+        return dict(self.artifactory.status(), enabled=True)
+
+    def artifactory_call(self, fn):
+        if self.artifactory is None:
+            raise ApiError(404, "NO_ARTIFACTORY", "Artifactory is not configured on this server")
+        try:
+            return fn(self.artifactory)
+        except ArtifactoryError as e:
+            raise ApiError(e.status, e.code, e.message, e.hint) from e
+
+    def artifactory_images(self, q):
+        repo, flt = _str(q, "repo"), _str(q, "q")
+        if not repo:
+            raise ApiError(400, "BAD_REQUEST", "repo is required")
+
+        def work(conn):
+            rtype = conn.repo_type(repo)
+            if rtype is None:
+                raise ArtifactoryError("NOT_FOUND", f"{repo[:60]!r} is not a Docker repository this token can see",
+                                       "Reload the repository list.", status=404)
+            return self.image_cache.get((repo, flt), lambda: conn.client().images(repo, rtype, flt), _flag(q, "refresh"))
+
+        rows, notes, truncated = self.artifactory_call(work)
+        rows = [dict(r, target=self.artifactory.target_for(r["repo"], r["image"], r["tag"])) for r in rows]
+        latest = self.store.latest_for_targets([r["target"] for r in rows])
+        for r in rows:
+            last = latest.get(r["target"])
+            r["last"] = None if not last else {k: last[k] for k in (
+                "scan_id", "status", "started_at", "total", "critical", "high", "medium", "low", "fixable", "os_name")}
+        page = artifactory.query_images(rows, sort=_str(q, "sort") or "pushed", desc=_str(q, "dir") != "asc",
+                                        page=_int(q, "page", 1, 1, 100000), per_page=_int(q, "per_page", 25, 1, 200))
+        page.update(notes=notes, truncated=truncated, max_rows=artifactory.MAX_ROWS, repo=repo)
+        return page
 
     def default_region(self):
         return self.batches.settings.get("default_region") or self.accounts.default_region()
@@ -539,8 +627,12 @@ def build_app(args):
     settings = SettingsStore(outdir / "settings.json", cli={
         "max_parallel": args.max_parallel, "max_selection": args.max_selection, "retries": args.retries,
         "scan_timeout_s": args.scan_timeout})
-    manager = BatchManager(store, outdir, accounts, settings, upload_uri=args.upload)
-    return App(outdir, accounts, store, manager, token=args.token, allowed_hosts=args.allowed_host)
+    try:
+        conn = Connection()
+    except ValueError as e:
+        raise ScanError(str(e)) from e
+    manager = BatchManager(store, outdir, accounts, settings, upload_uri=args.upload, artifactory_conn=conn)
+    return App(outdir, accounts, store, manager, token=args.token, allowed_hosts=args.allowed_host, artifactory_conn=conn)
 
 
 def main(argv=None):

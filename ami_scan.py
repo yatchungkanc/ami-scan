@@ -4,10 +4,17 @@
   ami_scan.py ami-0123                          one target
   ami_scan.py ami-0123 ami-0456 i-0789          several, scanned in parallel
   ami_scan.py --batch-file targets.txt          one id per line, '#' starts a comment
+  ami_scan.py image:rt.artifactory.tio.systems/my-docker/team/app:1.4.2
+                                                a container image in Artifactory (scanned with `trivy image`)
 
 Limits (defaults; also settable with AMI_SCAN_MAX_PARALLEL / AMI_SCAN_MAX_SELECTION)
   --max-parallel 4     scans running at once
   --max-selection 10   targets allowed in one batch
+
+Artifactory images: `python artifactory.py repos|images <repo>` lists them and prints the target to use.
+  Credentials come from the environment, never from arguments: ARTIFACTORY_TOKEN (identity token) and, if the
+  registry needs it, ARTIFACTORY_USER. They are sent only to the Docker host named in AMI_SCAN_ARTIFACTORY_URL
+  (or AMI_SCAN_ARTIFACTORY_DOCKER_HOST). AWS and image targets can be mixed in one batch.
 
 Modes
   vm   Local. Runs `trivy vm ebs:<snapshot>` from this machine (EBS Direct APIs).
@@ -28,10 +35,11 @@ import sys
 import threading
 from pathlib import Path
 
+import artifactory
 from batch import BatchRunner, BatchSettings
 from errors import ScanError
 from publish import StatusReporter, upload_results
-from scanner import SEVERITIES, ScanSettings, log, scan_ami, write_result_file
+from scanner import SEVERITIES, ScanSettings, log, scan_ami, scan_image, write_result_file
 from store import DEFAULT_DB, Store
 
 
@@ -58,7 +66,8 @@ def print_report(results):
         return
 
     w = 8  # wide enough for counts in the tens of thousands
-    print(f"{'Target':<24}{'Status':<11}{'Crit':>{w}}{'High':>{w}}{'Med':>{w}}{'Low':>{w}}{'Fixable':>{w}}  Note")
+    tw = max(24, *(len(r.target) + 2 for r in results))  # image references are long; AWS ids keep the old 24
+    print(f"{'Target':<{tw}}{'Status':<11}{'Crit':>{w}}{'High':>{w}}{'Med':>{w}}{'Low':>{w}}{'Fixable':>{w}}  Note")
     for r in results:
         c = r.counts
         if r.status == "done":
@@ -68,13 +77,13 @@ def print_report(results):
             if any(x.startswith("OS_NOT_DETECTED") for x in r.warnings):
                 notes.append("OS NOT DETECTED: incomplete")
             fixable = sum(r.fixable.values())
-            print(f"{r.target:<24}{r.status:<11}{c.get('CRITICAL', 0):>{w}}{c.get('HIGH', 0):>{w}}"
+            print(f"{r.target:<{tw}}{r.status:<11}{c.get('CRITICAL', 0):>{w}}{c.get('HIGH', 0):>{w}}"
                   f"{c.get('MEDIUM', 0):>{w}}{c.get('LOW', 0):>{w}}{fixable:>{w}}  {', '.join(notes)}")
         else:
             e = r.error or {}
-            print(f"{r.target:<24}{r.status:<11}  [{e.get('code', '?')}] {e.get('message', '')}")
+            print(f"{r.target:<{tw}}{r.status:<11}  [{e.get('code', '?')}] {e.get('message', '')}")
             if e.get("hint"):
-                print(f"{'':<35}  hint: {e['hint']}")
+                print(f"{'':<{tw + 11}}  hint: {e['hint']}")
     for r in results:
         for warning in r.warnings:
             if "LEAKED" in warning:
@@ -127,6 +136,16 @@ def main():
         meta[k] = v
     if args.scan_id and len(set(targets)) != 1:
         p.error("--scan-id needs exactly one target")
+    has_images = any(t.startswith("image:") for t in targets)
+    if has_images and args.mode == "ec2":
+        p.error("image targets cannot be scanned in --mode ec2")
+    if has_images:
+        for t in targets:
+            if t.startswith("image:"):
+                try:
+                    artifactory.image_ref(t)
+                except ValueError as e:
+                    p.error(str(e))
 
     settings = ScanSettings(
         mode=args.mode, profile=args.profile, region=args.region, outdir=args.outdir,
@@ -136,7 +155,11 @@ def main():
     try:
         batch = BatchSettings.from_env(
             max_parallel=args.max_parallel, max_selection=args.max_selection, retries=args.retries)
-        scan_fn = functools.partial(scan_ami, scan_id=args.scan_id) if args.scan_id else scan_ami
+        base_fn = scan_ami
+        if has_images:   # only when images are present, so AWS-only runs behave exactly as before
+            def base_fn(target, settings, **kw):
+                return (scan_image if target.startswith("image:") else scan_ami)(target, settings, **kw)
+        scan_fn = functools.partial(base_fn, scan_id=args.scan_id) if args.scan_id else base_fn
         runner = BatchRunner(targets, settings, batch, scan_fn=scan_fn, batch_id=args.batch_id)
     except ScanError as e:
         print(f"error: {e.message}", file=sys.stderr)
