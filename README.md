@@ -21,9 +21,22 @@ Resources the scanner creates are tagged `scanner=ami-vuln`, `scan-id`, `scan-ta
 - No entitlement checks: anyone who can open the console can scan every account it has profiles for.
 - Raw finding counts are noisy (on RHEL 8.10 about 50k rows, ~1.3k fixable, ~6.4k unique CVEs). Use the fixable and unique-CVE counts alongside raw totals.
 
-## Quick start (CLI)
+## Prerequisites
 
-Requirements: Python 3.12, [Trivy](https://trivy.dev) on `PATH`, AWS credentials (e.g. an SSO profile) with the permissions in the security notes below.
+- Python 3.12 and [Trivy](https://trivy.dev) on `PATH` (podman for the container route).
+- AWS CLI v2 with an SSO profile in `~/.aws/config` for each account to scan. Needed permissions: describe, snapshot create/delete, EBS block reads, and KMS use for encrypted snapshots (see the security notes).
+- **A current AWS SSO login.** Log in before scanning and whenever the session expires:
+
+  ```bash
+  aws sso login --profile my-profile
+  aws sts get-caller-identity --profile my-profile   # confirm the token works
+  ```
+
+  SSO sessions are short-lived. When the token expires, scans fail with an expired-token error (the console shows it as a failure reason with a hint) and the console cannot show Identity Center account names. Run `aws sso login` again and start a new batch; already-finished scans are kept. A long scan can outlive the token, so log in fresh before a big batch.
+- The web console uses each account's SSO profile from `~/.aws/config`, so log in to every profile you want to scan.
+- Behind TLS inspection (e.g. Zscaler), `pip` and Trivy downloads need your corporate root CA trusted (see the container section).
+
+## Quick start (CLI)
 
 ```bash
 python -m venv .venv
